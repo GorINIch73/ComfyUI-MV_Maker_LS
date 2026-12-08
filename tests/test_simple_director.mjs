@@ -96,6 +96,45 @@ assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.cont
 assert.ok(evaluate("Object.values(parseBoard(auto).clips).every(c=>c.link==='auto'&&c.next==='auto')"));
 assert.equal(evaluate("snapTail(39,226-39-17)"), 34);
 assert.equal(evaluate("snapRun(40,226-5-17)"), 39);
+// A settled reply outranks the guess: the server gave up the `auto` tails that would move a
+// rendered successor off its own take, and the preview must show the cut the queue will build.
+// It only counts while the reply still describes the board on screen, hence the matching key.
+evaluate("auto._h3DirectorUI.seam={clips:{"
+    + "1:{frames:226,context:0,tail:0,clip_status:{status:'ready',take:1}},"
+    + "2:{frames:226,context:39,tail:0,clip_status:{status:'stale'}},"
+    + "3:{frames:226,context:39,tail:0,clip_status:{status:'ready',take:1}}}};"
+    + "auto._h3DirectorUI.seamKey=auto._h3DirectorUI.settingsKey;"
+    + "refreshDirector(auto,true);");
+assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance,s.outStartFrame,s.block]))"),
+    JSON.stringify([[0, 0, 226, 0, 1], [39, 0, 187, 226, 1], [39, 0, 187, 413, 1]]));
+// A reply for a different board is stale: the panel goes back to its own optimistic geometry,
+// which only anchors on the clips its status reply reported as ready (clip 2 is stale).
+evaluate("auto._h3DirectorUI.seamKey='other-board';refreshDirector(auto,true);");
+assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance]))"),
+    JSON.stringify([[0, 0, 226], [39, 34, 153], [0, 0, 226]]));
+// The audio preview follows the cut, not the conditioned span: a chain-anchored clip is
+// rendered `frames` long but only its `advance` frames from `outStart` reach the cut, so the
+// board has to play the interval the clip file and the assembled video contain.
+evaluate(`
+    var anchored = timelinePlan(22, 9.4, {version:3,clips:{1:{seconds:9.4},2:{seconds:9.4},3:{seconds:3}}},
+        false, new Set([1,2]), true)[2];
+`);
+assert.equal(evaluate("JSON.stringify([anchored.frames,anchored.context,anchored.advance,anchored.outStartFrame])"),
+    JSON.stringify([107, 39, 68, 379]));
+assert.equal(evaluate("JSON.stringify(Object.entries(audioPreviewWindow(anchored).cut).map(([k,v])=>[k,+(v*24).toFixed(4)]))"),
+    JSON.stringify([["start", 379], ["end", 447]]));
+assert.equal(evaluate("audioPreviewWindow(anchored).default"), "cut");
+// The timeline is the promise: a 7 s chain clip keeps 170 frames of its own in the cut
+// (7.083 s) and pays its 39-frame head anchor on top of that, same as core.block_plan.
+evaluate("var ownCut = timelinePlan(22, 7, {version:3,clips:{1:{seconds:7},2:{seconds:7}}}, false, new Set([1]), true)[1];");
+assert.equal(evaluate("JSON.stringify([ownCut.frames,ownCut.context,ownCut.advance,Math.round(ownCut.cutSeconds*1000)/1000,ownCut.shortBy])"),
+    JSON.stringify([209, 39, 170, 7.083, 0]));
+assert.equal(evaluate("JSON.stringify(Object.entries(audioPreviewWindow(anchored).span).map(([k,v])=>[k,+(v*24).toFixed(4)]))"),
+    JSON.stringify([["start", 340], ["end", 447]]));
+// An unanchored clip has nothing to subtract: its cut and its span are the same interval.
+evaluate("var plain = timelinePlan(22, 9.4, {version:3,clips:{1:{seconds:9.4}}}, false, new Set(), true)[0];");
+assert.equal(evaluate("audioPreviewWindow(plain).default"), "span");
+assert.equal(evaluate("Math.abs(audioPreviewWindow(plain).cut.end-audioPreviewWindow(plain).span.end)<1e-9"), true);
 // Queue order: a tail pin renders the successor first; anchors that feed each other
 // in one batch are reported instead of deadlocking.
 assert.equal(evaluate("JSON.stringify(queueOrder([{index:1,context:0,tail:34},{index:2,context:0,tail:0}],[1,2],new Set()).ordered)"), "[2,1]");

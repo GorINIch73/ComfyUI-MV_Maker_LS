@@ -79,10 +79,28 @@ def main(argv=None) -> int:
 
     board_json = json.loads(board)
     links = seams.board_attachments(board_json)
-    plan = core.block_plan(board, float(duration), allow_chain=True,
-                           ready=seams.board_ready(links, records, dirs["clips"]))[1]
+    pins = board_json.get("pins", {}) or {}
+    ready = seams.board_ready(links, records, dirs["clips"])
+
+    def plan_pass(dropped: set[int], speculative: bool) -> dict:
+        return core.block_plan(board, float(duration), allow_chain=True, ready=ready,
+                               no_tail=dropped, stop_at_board_end=speculative)[1]
+
+    # The same fixed point the Director plans with: an `auto` tail that leaves a successor off
+    # its take, or the cut short of the song, is dropped instead of cutting the master song
+    # against timings no take was rendered at.
+    dropped = set()
+    while True:
+        plan = plan_pass(dropped, True)
+        statuses = seams.build_statuses(plan, records, args.width, args.height,
+                                        pins, links, dirs["clips"])
+        demoted = seams.auto_tails_to_drop(plan, statuses, float(duration) * seams.FPS) - dropped
+        if not demoted:
+            break
+        dropped |= demoted
+    plan = plan_pass(dropped, False)
     statuses = seams.build_statuses(plan, records, args.width, args.height,
-                                    board_json.get("pins", {}) or {}, links, dirs["clips"])
+                                    pins, links, dirs["clips"])
     try:
         seams.require_valid_anchors(plan, statuses)
         parts = seams.assembly_plan(plan, statuses, int(round(float(duration) * seams.FPS)))

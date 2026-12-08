@@ -95,8 +95,10 @@ tests/test_simple_director.mjs` — оба зелёные, ComfyUI не треб
    Поэтому блок = 2–4 ссылки, а блоки между собой склеиваются монтажно (или через новый
    набор референсов).
 
-Эффект для плана: `advance = frames - context` (новое содержание за клип). При
-226 к и контексте 39 к новое содержание = 187 к = 7.79 с вместо 9.42 с.
+Эффект для плана: якоря поверх клипа, `frames = min(226, h3(seconds + (context+tail)/24))`,
+а `advance` (то, что клип даёт в монтаж) остаётся равен запрошенной длине. При 9.4 с с
+якорями 39/34 ран упирается в потолок 226 к → в монтаж идёт 153 к = 6.375 с, и план честно
+сообщает нехватку: `short_by` (кадры минус сетка/потолок) и `capped` (минус только потолок).
 
 ---
 
@@ -173,8 +175,9 @@ tests/test_simple_director.mjs` — оба зелёные, ComfyUI не треб
   `tail_start % 5 == 0`, поэтому исходник можно обрезать ровно по стык лишь когда
   `frames - tail` снова попадает в сетку `5+17k`, то есть `tail = 17·k`.
 - план обязан оставить на генерацию минимум один период H3 (`MIN_NEW_FRAMES = 17`):
-  cap head = `frames - 5 - 17`, cap tail = `frames - context - 17`; для 226 к при head 39
-  это `tail ≤ 170`.
+  cap head = `frames - tail - 17`, cap tail = `frames - context - 17`; сверх этого якорь —
+  желание: лишнее снимается сначала с хвоста, затем с головы, и лишь клип, которому не хватает
+  даже минимального прогона (`frames < 22`), отвергается («no room»).
 - миграция: `version:1|2` читаются как `link="cut"`, `next="off"` → тайминги апстрима не
   меняются.
 
@@ -205,10 +208,12 @@ snap_tail(requested, cap) -> int         # ближайшее кратное TAI
 block_plan(board_data, song_duration, allow_chain=False, ready=(),
            head_default=39, tail_default=34) -> (normalized_board_json, plan)
     plan[clip] = frames, context, tail, trim, advance, start_frame, out_start_frame,
-                 start_seconds, out_start_seconds, seconds, link, next, block
+                 start_seconds, out_start_seconds, seconds, link, next, block,
+                 short_by, capped
     out_start(N)   = out_start(N-1) + advance(N-1)   # в монтаж без дыр и без дублей
     start_frame(N) = out_start(N) - context(N)       # интервал песни отмотан на якорь
-    advance(N)     = frames - context - tail         # новое содержание клипа
+    frames(N)      = min(226, h3(seconds + (context+tail)/24))   # якоря поверх клипа
+    advance(N)     = frames - context - tail         # ровно то, что просил борд
     остановка: start_frame + frames >= song_duration * 24; покрытие = sum(advance)
 
 explicit_board_timing(board_data, song_duration)   # = block_plan(allow_chain=False), {clip: frames}

@@ -7,6 +7,9 @@ function isSimpleDirector(node) {
     return node?.comfyClass === SIMPLE_NODE_NAME || node?.type === SIMPLE_NODE_NAME;
 }
 const FPS = 24;
+// One H3 generation stays inside the ten seconds the workflows are built for; with seams the
+// anchors are paid for out of this ceiling, which is what shortens an over-long request.
+const MAX_GENERATION_FRAMES = 226;
 const AUDIO_PREVIEW_QUANTUM_SECONDS = 0.1;
 const AUDIO_SEEK_TOLERANCE_SECONDS = 0.075;
 const AUDIO_SEEK_TIMEOUT_MS = 2500;
@@ -80,7 +83,7 @@ function h3FrameLength(seconds, simple = false) {
     const lower = 5 + lowerStep * 17;
     const upper = lower + 17;
     const frames = target - lower <= upper - target ? lower : upper;
-    return simple ? Math.min(frames, 226) : frames;
+    return simple ? Math.min(frames, MAX_GENERATION_FRAMES) : frames;
 }
 
 // Anchor rules are the same ones core.block_plan applies, so the board preview and
@@ -139,6 +142,24 @@ function seamReady(ui) {
     return ready;
 }
 
+function settledAnchors(ui) {
+    // The plan the server settled on. It gives up an `auto` tail whose successor would be
+    // moved off its own take, and the anchors change the generated run, so the board preview
+    // must show those numbers and not the ones it would guess before the reply arrives. The
+    // reply only counts while it still describes the board the panel is showing.
+    if (!ui?.seamKey || ui.seamKey !== ui.settingsKey) return new Map();
+    const anchors = new Map();
+    for (const [index, step] of Object.entries(ui?.seam?.clips ?? {})) {
+        if (!Number.isInteger(Number(step?.frames))) continue;
+        anchors.set(Number(index), {
+            frames: Number(step.frames),
+            context: Math.trunc(Number(step.context) || 0),
+            tail: Math.trunc(Number(step.tail) || 0),
+        });
+    }
+    return anchors;
+}
+
 function seamOverridesKey(board) {
     return Object.entries(board?.clips ?? {})
         .map(([index, entry]) => [Number(index), entry?.link ?? "", entry?.next ?? "",
@@ -174,7 +195,8 @@ function requestedClipSeconds(board, clipIndex, defaultSeconds) {
     return Number.isFinite(value) && value > 0 ? value : defaultSeconds;
 }
 
-function timelinePlan(duration, defaultSeconds, board, simple = false, ready = new Set(), chain = false) {
+function timelinePlan(duration, defaultSeconds, board, simple = false, ready = new Set(), chain = false,
+                      anchors = new Map()) {
     const songSeconds = Math.max(0, Number(duration) || 0);
     if (!songSeconds) return [];
     const segments = [];
@@ -183,18 +205,18 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
     for (let index = 1; index <= 9999; index++) {
         const entry = board?.clips?.[String(index)] ?? {};
         const requestedSeconds = requestedClipSeconds(board, index, defaultSeconds);
-        const frames = h3FrameLength(requestedSeconds, simple);
         let link = seamMode(entry.link, LINK_MODES, DEFAULT_LINK);
         let nextMode = seamMode(entry.next, NEXT_MODES, DEFAULT_NEXT);
         if (!chain) { link = "cut"; nextMode = "off"; }
-        let context = 0;
-        let tail = 0;
+        let contextWanted = 0;
+        let tailWanted = 0;
         let error = "";
+        // `seconds` is the clip's own interval on the timeline; both anchors are rendered on
+        // top of it and trimmed back out, so the anchors size the run, the run does not size
+        // the clip. Same order as core.block_plan.
         if (link !== "cut" && index > 1) {
             if (ready.has(index - 1)) {
-                context = snapRun(entry.context ?? DEFAULT_HEAD_FRAMES,
-                    frames - MIN_ANCHOR_FRAMES - MIN_NEW_FRAMES);
-                if (context < MIN_ANCHOR_FRAMES) error = "chained, but the clip is too short for a legal head anchor";
+                contextWanted = Math.max(0, Math.trunc(Number(entry.context ?? DEFAULT_HEAD_FRAMES) || 0));
             } else if (link === "chain") {
                 error = `clip ${index - 1} has no ready take`;
             }
@@ -203,10 +225,30 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
         }
         if (nextMode !== "off") {
             if (ready.has(index + 1)) {
-                tail = snapTail(entry.tail ?? DEFAULT_TAIL_FRAMES, frames - context - MIN_NEW_FRAMES);
+                tailWanted = Math.max(0, Math.trunc(Number(entry.tail ?? DEFAULT_TAIL_FRAMES) || 0));
             } else if (nextMode === "on") {
                 error = `clip ${index + 1} has no ready take to pin`;
             }
+        }
+        const uncapped = h3FrameLength(requestedSeconds + (contextWanted + tailWanted) / FPS);
+        let frames = Math.min(uncapped, MAX_GENERATION_FRAMES);
+        // Anchors are wants: what the run cannot carry comes off the tail first, then the
+        // head, so a clip always keeps its last H3 period.
+        const wantsHead = contextWanted > 0;
+        const budget = Math.max(0, frames - MIN_NEW_FRAMES);
+        contextWanted = Math.min(contextWanted, budget);
+        tailWanted = Math.min(tailWanted, budget - contextWanted);
+        let context = contextWanted ? snapRun(contextWanted, frames - tailWanted - MIN_NEW_FRAMES) : 0;
+        if (wantsHead && context < MIN_ANCHOR_FRAMES) error = "chained, but the clip is too short for a legal head anchor";
+        let tail = tailWanted ? snapTail(tailWanted, frames - context - MIN_NEW_FRAMES) : 0;
+        const settled = anchors.get(index);
+        if (settled) {
+            // The Director node's plan is authoritative: it knows which auto joins really
+            // carry a tail and which take each seam reads. Only valid while the board the
+            // reply was computed for is still the current board.
+            frames = settled.frames;
+            context = settled.context;
+            tail = settled.tail;
         }
         if (context === 0 && index > 1) block += 1;
         const advance = frames - context - tail;
@@ -218,6 +260,9 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
             requestedSeconds,
             frames,
             actualSeconds: frames / FPS,
+            cutSeconds: advance / FPS,
+            shortBy: Math.max(0, Math.round(requestedSeconds * FPS) - advance),
+            cappedBy: Math.max(0, uncapped - frames),
             link,
             next: nextMode,
             context,
@@ -259,6 +304,21 @@ function seamSummary(primary, segment, seam) {
     if (segment.error) parts.push(segment.error);
     if (seam?.error) parts.push(seam.error);
     return parts.join(" — ");
+}
+
+function audioPreviewWindow(segment) {
+    // Two different intervals a clip can mean, and only one of them is what the clip file
+    // holds: its head anchor rows belong to the predecessor's picture and its tail rows to the
+    // successor's, so the assembled cut keeps `advance` frames starting at `outStart`. The
+    // default preview has to stop where the rendered clip stops; the conditioned span is what
+    // the sampler hears, anchors included, and is worth hearing when judging a seam.
+    const span = { start: segment.start, end: segment.end };
+    const cutEnd = Math.min(segment.end, segment.outStart + segment.advance / FPS);
+    return {
+        span,
+        cut: { start: segment.outStart, end: Math.max(segment.outStart, cutEnd) },
+        default: segment.trim > 0 ? "cut" : "span",
+    };
 }
 
 function seamChoice(label, allowed, current, title, pick) {
@@ -321,7 +381,7 @@ function seamControls(node, board, entry, primary, segment, ui) {
     ];
 }
 
-async function fetchSeamStatus(node) {
+async function fetchSeamStatus(node, key = "") {
     const ui = node?._h3DirectorUI;
     if (!ui || !chainLane(node) || !api?.fetchApi) return;
     const params = new URLSearchParams({
@@ -334,8 +394,11 @@ async function fetchSeamStatus(node) {
         const response = await api.fetchApi(`/mvls_ls/status?${params}`);
         const data = await response.json?.();
         ui.seam = data && typeof data === "object" ? data : { error: "the status reply could not be read" };
+        // The plan is only mirrorable while the board it was computed for is still current.
+        ui.seamKey = key && key === ui.settingsKey ? key : "";
     } catch (error) {
         ui.seam = { error: String(error?.message ?? error) };
+        ui.seamKey = "";
     }
     renderDirector(node, true);
 }
@@ -1212,7 +1275,7 @@ function renderDirector(node, force = false) {
         item.textContent = `${index}${link.unlinked ? " ⛔"
             : clipStatus === "ready" ? " ✓" : clipStatus === "stale" ? " !" : ""}`;
         const identity = segment
-            ? `Clip ${index}: ${themeNames[entry.theme - 1].name}; ${segment.requestedSeconds.toFixed(3)}s requested → ${segment.actualSeconds.toFixed(6)}s (${segment.frames} frames, ${segment.advance} in the cut); take ${entry.take}${segment.error ? `; ${segment.error}` : ""}${clipStatus ? `; take status: ${clipStatus}` : ""}`
+            ? `Clip ${index}: ${themeNames[entry.theme - 1].name}; ${segment.requestedSeconds.toFixed(3)}s requested → ${segment.actualSeconds.toFixed(6)}s (${segment.frames} frames, ${segment.advance} = ${(segment.advance / FPS).toFixed(3)}s in the cut); take ${entry.take}${segment.error ? `; ${segment.error}` : ""}${clipStatus ? `; take status: ${clipStatus}` : ""}`
             : `Clip ${index}: ${themeNames[entry.theme - 1].name}; take ${entry.take}`;
         item.title = `${identity}; file: ${link.name || "none"}${link.unlinked ? " (unlinked)" : ""}`;
         ui.clipGrid.append(item);
@@ -1233,14 +1296,12 @@ function renderDirector(node, force = false) {
         isSimpleDirector(node),
         seamReady(ui),
         chainLane(node),
+        settledAnchors(ui),
     )[primary - 1];
-    const previewStart = Math.max(
-        0,
-        Math.round(segment.start / AUDIO_PREVIEW_QUANTUM_SECONDS) * AUDIO_PREVIEW_QUANTUM_SECONDS,
-    );
-    const previewEnd = previewStart + segment.duration;
-    ui.audioSegmentStart = previewStart;
-    ui.audioSegmentEnd = previewEnd;
+    const windows = audioPreviewWindow(segment);
+    let previewWindow = windows.default;
+    let previewStart = 0;
+    let previewEnd = 0;
     const audioPanel = element("div", {
         display: "flex",
         flexDirection: "column",
@@ -1250,14 +1311,49 @@ function renderDirector(node, force = false) {
         borderRadius: "5px",
         background: "#17212b",
     });
-    const audioHeading = element("div", { color: "#d9e7f2", fontSize: "12px", fontWeight: "700" },
-        `Clip ${primary} audio — ${formatTimePrecise(segment.start)} to ${formatTimePrecise(segment.end)} (${segment.duration.toFixed(3)}s)`);
-    const previewOffset = previewStart - segment.start;
-    const previewSeekNote = Math.abs(previewOffset) >= 0.0005
-        ? ` Preview playback begins at ${formatTimePrecise(previewStart)}, rounded ${previewOffset > 0 ? "forward" : "back"} ${Math.abs(previewOffset).toFixed(3)}s for reliable MP3 seeking.`
-        : "";
-    const audioStatus = element("div", { color: "#aebdcc", fontSize: "11px" },
-        `${segment.requestedSeconds.toFixed(3)}s requested → nearest H3 duration ${segment.actualSeconds.toFixed(6)}s (${segment.frames} frames).${previewSeekNote}`);
+    const audioHeading = element("div", { color: "#d9e7f2", fontSize: "12px", fontWeight: "700" }, "");
+    const audioStatus = element("div", { color: "#aebdcc", fontSize: "11px" }, "");
+    const showPreviewWindow = () => {
+        const chosen = windows[previewWindow];
+        previewStart = Math.max(
+            0,
+            Math.round(chosen.start / AUDIO_PREVIEW_QUANTUM_SECONDS) * AUDIO_PREVIEW_QUANTUM_SECONDS,
+        );
+        previewEnd = previewStart + (chosen.end - chosen.start);
+        ui.audioSegmentStart = previewStart;
+        ui.audioSegmentEnd = previewEnd;
+        const previewOffset = previewStart - chosen.start;
+        const previewSeekNote = Math.abs(previewOffset) >= 0.0005
+            ? ` Preview playback begins at ${formatTimePrecise(previewStart)}, rounded ${previewOffset > 0 ? "forward" : "back"} ${Math.abs(previewOffset).toFixed(3)}s for reliable MP3 seeking.`
+            : "";
+        audioHeading.textContent = `Clip ${primary} audio — ${previewWindow === "cut" ? "its own cut" : "conditioned span"}`
+            + ` ${formatTimePrecise(previewStart)} to ${formatTimePrecise(previewEnd)} (${(previewEnd - previewStart).toFixed(3)}s)`;
+        audioStatus.textContent = `${segment.requestedSeconds.toFixed(3)}s requested → nearest H3 duration`
+            + ` ${segment.actualSeconds.toFixed(6)}s (${segment.frames} frames). Its own picture is ${segment.advance}f`
+            + ` (${(segment.advance / FPS).toFixed(3)}s): ${segment.context}f head and ${segment.tail}f tail belong to the`
+            + ` neighbours' picture and sound.${previewSeekNote}`;
+    };
+    showPreviewWindow();
+    let windowSelect = null;
+    if (segment.trim > 0) {
+        windowSelect = styleInput(document.createElement("select"));
+        for (const [mode, label] of [["cut", "its own cut (the clip file)"],
+                                     ["span", "conditioned span (anchors included)"]]) {
+            const option = document.createElement("option");
+            option.value = mode;
+            option.textContent = label;
+            windowSelect.append(option);
+        }
+        windowSelect.value = previewWindow;
+        windowSelect.title = "This clip only contributes its own frames to the cut: its head anchor is the previous clip's"
+            + " picture continued, its tail anchor is the next clip's beginning. The cut interval is the audio the rendered"
+            + " clip file and the assembled video contain; the span is what the sampler is conditioned on.";
+        windowSelect.addEventListener("change", () => {
+            stopAudioPreview(ui);
+            previewWindow = windows[windowSelect.value] ? windowSelect.value : "cut";
+            showPreviewWindow();
+        });
+    }
     const audioControls = element("div", { display: "flex", gap: "7px", flexWrap: "wrap" });
     const audio = document.createElement("audio");
     audio.controls = true;
@@ -1414,7 +1510,7 @@ function renderDirector(node, force = false) {
         audioStatus.style.color = "#ffb4ab";
         audioStatus.textContent = "The selected master song could not be loaded for preview.";
     });
-    audioControls.append(playButton, replayButton);
+    audioControls.append(playButton, replayButton, ...(windowSelect ? [windowSelect] : []));
     audioPanel.append(audioHeading, audioStatus, audioControls, audio);
     const row = element("div", { display: "flex", gap: "8px" });
     row.style.flexWrap = "wrap";
@@ -1541,7 +1637,8 @@ function refreshDirector(node, force = false) {
     const applyDuration = (duration) => {
         if (ui.settingsKey !== settingsKey) return;
         ui.duration = duration;
-        ui.timeline = timelinePlan(duration, clipSeconds, board, isSimpleDirector(node), seamReady(ui), chainLane(node));
+        ui.timeline = timelinePlan(duration, clipSeconds, board, isSimpleDirector(node),
+                                   seamReady(ui), chainLane(node), settledAnchors(ui));
         if (isSimpleDirector(node)) {
             // New clips start at seven requested seconds, then persist their own
             // duration. There is no shared timing control or inherited duration.
@@ -1573,11 +1670,16 @@ function refreshDirector(node, force = false) {
                 .filter(([, clip]) => clip?.clip_status?.status === "detached")
                 .map(([clip]) => Number(clip))
                 .sort((left, right) => left - right);
+            const short = ui.timeline
+                .filter((segment) => segment.cappedBy > 0)
+                .map((segment) => `clip ${segment.index}: the 226f H3 cap leaves ${(segment.cutSeconds).toFixed(3)}s of the`
+                                  + ` ${segment.requestedSeconds.toFixed(3)}s asked for, shorten it or its anchors`);
             ui.status.textContent = `${filename} — ${formatTime(duration)} — ${ui.clipCount} clips in ${blocks} block${blocks === 1 ? "" : "s"}; the cut is ${coverage}f (${(coverage / FPS).toFixed(3)}s)`
                 + (stale.length ? `; take to re-render: ${stale.join(", ")}` : "")
                 + (detached.length ? `; unlinked (no file): ${detached.join(", ")}` : "")
-                + (broken.length ? `; ${broken.join("; ")}` : "");
-            void fetchSeamStatus(node);
+                + (broken.length ? `; ${broken.join("; ")}` : "")
+                + (short.length ? `; ${short.join("; ")}` : "");
+            void fetchSeamStatus(node, settingsKey);
         } else if (isSimpleDirector(node)) {
             ui.status.textContent = `${filename} — ${formatTime(duration)} — ${ui.clipCount} clips; edit each clip's duration below (H3 frame aligned, up to 10 actual seconds).`;
         } else {

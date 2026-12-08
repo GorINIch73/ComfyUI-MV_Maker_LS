@@ -53,15 +53,18 @@ Two native H3 mechanisms carry a seam, no core patches:
   model uses for keyframes. The rows are sliced out of the neighbour's latent, so there is
   no VAE round trip.
 
-Both anchors live inside the generated clip. The audio stays one frame-exact slice of the
-master song, and the overlap is removed later during assembly, so lip-sync never drifts.
+The anchors are extra frames rendered on top of the clip's own interval: the head rows are
+conditioned before it, the tail rows after it, and assembly cuts both back out. A clip
+therefore contributes exactly its board length to the cut, and the audio stays one frame-exact
+slice of the master song, so lip-sync never drifts.
 
-| Quantity | Rule | Default |
+| Quantity | Rule | Example |
 | --- | --- | --- |
-| clip length | `5 + 17k`, at most 226 frames | 226 (9.417 s) |
+| clip's own frames in the cut (`advance`) | what the board asks for, snapped to the frame grid | 7 s → 170 (7.083 s) |
+| generated run `frames` | nearest `5 + 17k` run to `advance + context + tail`, at most 226 | 7 s + 39 + 34 → 226 |
 | head anchor `context` | an H3 run: 5, 22, 39, … | 39 |
 | tail anchor `tail` | a multiple of 17, otherwise the latent cut leaves the 5-step grid | 34 |
-| new content `advance` | `frames - context - tail` | 153 |
+| short of the request | `short_by` frames lost to the grid, `capped` of them to the 226-frame ceiling | 7 s + both anchors → `capped` 17 |
 | end of the cut | set by the song, the last clip is shortened | — |
 
 The board carries this per clip: `link` = `cut` / `chain` / `auto`, `next` =
@@ -74,7 +77,14 @@ while the default was still `cut` carries that choice on every clip; `SEAMS: AUT
 CLIPS` in the Director re-opens the whole board in one action. The generation-only (Simple)
 lane cannot anchor at all, so it ignores `auto` and only refuses an explicit `chain` / `on`.
 A take whose geometry (length, position in the song, canvas) no longer matches the plan is
-reported `stale` and is never used as an anchor.
+reported `stale` and is never used as an anchor. Since the anchors sit on top of the clip's own
+frames, demanding a tail no longer moves the later clips along the song: it grows its own run
+inside the same 226-frame ceiling, and a take that is stale only for that tail still ends at the
+same frame of the song, so it keeps feeding its successor's head anchor. An `auto` tail is
+dropped whenever it would stale either side — re-rolling such a clip keeps the timing its
+neighbours were rendered at, and the join stays anchored one way (the successor still copies the
+predecessor's head rows). `next: on` keeps the two-way anchor even then: the clip that asks for
+it is the one that needs the fresh take.
 
 Each rendered take leaves a record next to its latent, which is what makes that check
 possible:
@@ -213,8 +223,15 @@ class. Installation does not require replacing ComfyUI core files.
    Render affected later clips again if their audio intervals change.
 
 H3 lengths snap to its legal `5 + 17k` frame grid. The Director displays the actual
-duration. Generations stay within ten actual seconds; requests near ten seconds
-use 226 frames (about 9.417 seconds) to stay inside that limit. Precise timing is
+duration. A clip's board duration is what its rendered file contributes to the cut: the
+`context` head and `tail` frames are rendered around it and belong to the neighbours' picture
+and sound, so the timeline interval, the clip file and the assembled video agree. In the Chain
+lane the board's audio preview plays that cut interval by default; the whole conditioned span
+the sampler hears stays selectable in the same panel. Generations stay within ten actual
+seconds: one run is capped at 226 frames (about 9.417 seconds), so a long clip plus its
+anchors cannot always fit — the plan then reports the lost frames (`short_by`, of which
+`capped` come from that ceiling) and the Director names the clips affected. Shorten the clip or
+its anchors to get the requested length back. Precise timing is
 stored in the clip table and node connections. MP3 preview seeking is rounded to
 0.1 seconds; generation timing remains frame aligned.
 

@@ -154,6 +154,28 @@ def record_fingerprint(record: dict) -> tuple | None:
         return None
 
 
+def plan_anchor_fingerprint(step: dict, width: int, height: int, fps: int = FPS) -> tuple:
+    """What a take must still match to feed its successor's head anchor.
+
+    The tail anchor is extra material the *successor's* beginning pins: it sits past the end of
+    the cut, so asking for it grows the run without moving the delivered frames. A take
+    rendered without that tail therefore still ends at the same frame of the song, with the same
+    head run, and stays a usable anchor for the successor even though the clip itself wants a
+    fresh take with the tail in it.
+    """
+    return (int(step["start_frame"]), int(step["context"]),
+            int(step["frames"]) - int(step["tail"]), int(width), int(height), int(fps))
+
+
+def record_anchor_fingerprint(record: dict) -> tuple | None:
+    try:
+        return (int(record["start_frame"]), int(record["context"]),
+                int(record["frames"]) - int(record["tail"]),
+                int(record["width"]), int(record["height"]), int(record["fps"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def make_take_record(clip: int, take: int, step: dict, width: int, height: int,
                      latent: str, mp4: str, prompt: str = "", created: str = "",
                      fps: int = FPS) -> dict:
@@ -167,10 +189,19 @@ def make_take_record(clip: int, take: int, step: dict, width: int, height: int,
 
 def fingerprints_match(planned: tuple, recorded: tuple | None) -> bool:
     """A zero width or height means the planner did not know the canvas, so it is a wildcard."""
-    if recorded is None:
+    return _matches(planned, recorded, (4, 5))
+
+
+def anchors_match(planned: tuple, recorded: tuple | None) -> bool:
+    """`fingerprints_match` for the shorter anchor fingerprint."""
+    return _matches(planned, recorded, (3, 4))
+
+
+def _matches(planned: tuple, recorded: tuple | None, canvas: tuple) -> bool:
+    if recorded is None or len(planned) != len(recorded):
         return False
     for index, (want, have) in enumerate(zip(planned, recorded)):
-        if index in (4, 5) and (want == 0 or have == 0):
+        if index in canvas and (want == 0 or have == 0):
             continue
         if want != have:
             return False
@@ -228,18 +259,24 @@ def clip_status(clip: int, step: dict, records: list[dict], width: int, height: 
     planned = plan_fingerprint(step, width, height)
     candidates = [rec for rec in mine if fingerprints_match(planned, record_fingerprint(rec))]
     stale = [rec for rec in mine if rec not in candidates]
+    # A demanded tail grows its own clip's run but delivers the same frames, so a take that is
+    # stale only for that tail still feeds its successor's head anchor.
+    wanted_anchor = plan_anchor_fingerprint(step, width, height)
+    anchor_ok = any(anchors_match(wanted_anchor, record_anchor_fingerprint(rec)) for rec in stale)
 
     if pinned_take is not None:
         chosen = next((rec for rec in candidates if int(rec.get("take", -1)) == int(pinned_take)), None)
         if chosen is None:
             return {"status": "stale", "clip": int(clip), "take": int(pinned_take),
-                    "pinned": int(pinned_take), "takes": sorted(int(r.get("take", 0)) for r in candidates),
+                    "pinned": int(pinned_take), "anchor_ok": anchor_ok,
+                    "takes": sorted(int(r.get("take", 0)) for r in candidates),
                     "stale_takes": sorted(int(r.get("take", 0)) for r in stale)}
     else:
         chosen = newest_of(candidates)
         if chosen is None:
             return {"status": "empty" if not stale else "stale", "clip": int(clip), "take": None,
-                    "takes": [], "stale_takes": sorted(int(r.get("take", 0)) for r in stale)}
+                    "anchor_ok": anchor_ok, "takes": [],
+                    "stale_takes": sorted(int(r.get("take", 0)) for r in stale)}
 
     return {"status": "ready", "clip": int(clip), "take": int(chosen.get("take", 0)),
             "latent": chosen.get("latent", ""), "mp4": chosen.get("mp4", ""),
@@ -379,17 +416,50 @@ def require_valid_anchors(plan: dict, statuses: dict) -> None:
 
     A neighbour that has a take but not one matching this geometry is not silently
     downgraded to a hard cut: that would move every later clip along the song and make
-    the reported timings a guess.
+    the reported timings a guess. A predecessor stale only for a tail the plan has just
+    started to ask for is the exception: the frames its successor copies sit inside the
+    part of the take that has not moved.
     """
     for clip, step in plan.items():
-        if step["context"] > 0 and statuses.get(clip - 1, {"status": "empty"})["status"] != "ready":
+        previous = statuses.get(clip - 1, {"status": "empty"})
+        if step["context"] > 0 and previous["status"] != "ready" and not previous.get("anchor_ok"):
             raise ValueError(
                 f"clip {clip} anchors clip {clip - 1}, but that take is "
-                f"{statuses.get(clip - 1, {'status': 'empty'})['status']}; re-render it or set this clip to cut")
+                f"{previous['status']}; re-render it or set this clip to cut")
         if step["tail"] > 0 and statuses.get(clip + 1, {"status": "empty"})["status"] != "ready":
             raise ValueError(
                 f"clip {clip} anchors clip {clip + 1}, but that take is "
                 f"{statuses.get(clip + 1, {'status': 'empty'})['status']}; render the successor first or set next: off")
+
+
+def auto_tails_to_drop(plan: dict, statuses: dict, song_frames: float | None = None) -> set[int]:
+    """`auto` joins whose tail anchor the plan has to give up.
+
+    A tail shortens its own clip's advance, so every later clip shifts back along the song by
+    exactly those frames, and the successor's take then sits somewhere the plan no longer puts
+    it: `stale`. The tail is also paid for out of the same 226-frame generation, so it can move
+    its *own* clip's run and stale that take too. Re-rendering either side cannot fix it,
+    because the tail only exists since the successor is rendered — the pair would chase each
+    other through endless retakes.
+    So an `auto` join drops the tail and keeps the timing the takes were rendered at; the seam
+    stays anchored one way (the successor's head still copies the predecessor's rows). Only an
+    explicit `next: on` asks for the two-way anchor, and then `require_valid_anchors` raises.
+
+    A tail also takes its frames out of the cut, so with `song_frames` given, every remaining
+    auto tail goes as soon as the planned cut stops short of the song: dropping tails is the
+    only way that board reaches the end, and a board that still falls short is reported by the
+    settled plan, not by a speculative one.
+    """
+    joins = {clip for clip, step in plan.items() if step["next"] == "auto" and step["tail"] > 0}
+    if not joins:
+        return set()
+    if song_frames and plan:
+        last = plan[max(plan)]
+        if last["start_frame"] + last["frames"] < float(song_frames):
+            return joins
+    return {clip for clip in joins
+            if statuses.get(clip, {"status": "empty"})["status"] != "ready"
+            or statuses.get(clip + 1, {"status": "empty"})["status"] != "ready"}
 
 
 def part_window(part: dict, source_frames: int) -> tuple[int, int]:

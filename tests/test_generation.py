@@ -184,10 +184,18 @@ class GenerationTests(unittest.TestCase):
             core.block_plan(chained, 30)
         with self.assertRaisesRegex(ValueError, "clip 1 cannot chain"):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4, "link": "chain"}}}), 30, allow_chain=True)
+        # The anchor is a want, not a licence to starve the clip: a 0.25 s chained clip takes
+        # the largest legal head run that still leaves one H3 period. Only a clip that cannot
+        # hold the smallest legal run at all is refused.
+        _, squeezed = core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
+                                                           "2": {"seconds": 0.25, "link": "chain"}}}),
+                                      9.5, allow_chain=True, ready={1})
+        self.assertEqual((squeezed[2]["context"], squeezed[2]["advance"]), (22, 17))
         with self.assertRaisesRegex(ValueError, "no room"):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
-                                                 "2": {"seconds": 0.25, "link": "chain"}}}), 30,
-                            allow_chain=True, ready={1})
+                                                 "2": {"seconds": 0.25, "link": "chain",
+                                                       "context": 5}}}),
+                            9.5, allow_chain=True, ready={1})
         _, normalized_blocks = core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
                                                                     "2": {"seconds": 9.4, "block": 5}}}), 18.0)
         self.assertEqual(normalized_blocks[2]["block"], 2)
@@ -255,12 +263,14 @@ class GenerationTests(unittest.TestCase):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4, "next": "yes"}}}), 18.0, allow_chain=True)
 
     def test_two_sided_anchors_leave_at_least_one_h3_period_to_generate(self):
+        # Both anchors ask for more than one generation can carry: the tail gives way first,
+        # the head takes the rest, and the clip keeps its one period of new material.
         board = json.dumps({"clips": {"1": {"seconds": 9.4},
                                       "2": {"seconds": 9.4, "link": "chain", "next": "on",
                                             "context": 1000, "tail": 1000},
                                       "3": {"seconds": 9.4}}})
         _, plan = core.block_plan(board, 16.0, allow_chain=True, ready={1, 2, 3})
-        self.assertEqual((plan[2]["context"], plan[2]["tail"]), (192, 17))
+        self.assertEqual((plan[2]["context"], plan[2]["tail"]), (209, 0))
         self.assertEqual(plan[2]["advance"], 17)
 
     def test_trim_window_drops_both_anchors_from_picture_and_sound(self):
@@ -311,7 +321,9 @@ class GenerationTests(unittest.TestCase):
     def test_chain_lane_refuses_a_stale_anchor(self):
         board = json.dumps({"clips": {"1": {"seconds": 9.4, "next": "on"},
                                       "2": {"seconds": 9.4, "link": "chain"}}})
-        stale_board = json.dumps({"clips": {"1": {"seconds": 8.0, "next": "on"},
+        # 8.0 s plus the 34-frame tail plans the same 226-frame run as 9.4 s, so it is not a
+        # new take; 6.0 s shortens the run, and the recorded take no longer matches.
+        stale_board = json.dumps({"clips": {"1": {"seconds": 6.0, "next": "on"},
                                             "2": {"seconds": 9.4, "link": "chain"}}})
         with tempfile.TemporaryDirectory() as tmp:
             dirs = seams.project_dirs(tmp, "Proj")
@@ -398,6 +410,41 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(result[13:15], ("ready", 379))
         self.assertEqual(result[15]["anchor_takes"], {1: 4})
         self.assertEqual(result[15]["neighbours"]["1"]["out_start_frame"], 0)
+
+    def test_retaking_a_clip_keeps_its_rendered_successor_on_its_own_take(self):
+        # clip 1 was rendered before clip 2 existed, so it carries no tail; clip 2 was then
+        # rendered at the frame that tail-less plan gave it (136). Re-queueing clip 1 must not
+        # invent the default 34-frame tail, drag clip 2 back to 102 and call that take stale.
+        audio_duration = 294 / 24
+        board = json.dumps({"clips": {"1": {"seconds": 7.292, "theme": 1},
+                                      "2": {"seconds": 6.583, "theme": 1, "prompt": "second"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = seams.project_dirs(tmp, "Proj")
+            rendered = core.block_plan(board, audio_duration, allow_chain=True, ready={1})[1]
+            self.assertEqual((rendered[1]["tail"], rendered[2]["start_frame"]), (0, 136))
+            for clip, step in rendered.items():
+                seams.write_take(dirs["takes"], seams.make_take_record(
+                    clip, 1, step, 864, 480, f"{clip}.pt", f"{clip}", "", ""))
+            with patch.object(nodes.folder_paths, "get_output_directory", return_value=tmp, create=True):
+                plan, statuses, _ = nodes.plan_and_statuses(board, audio_duration, "Proj",
+                                                            seams.OUTPUT_ROOT, "chain", 864, 480)
+                # An explicit `next: on` grows clip 1's own run: the tail sits past the end of
+                # the cut, so clip 2 keeps the frame it was rendered at and only clip 1 wants a
+                # fresh take. That stale take still carries the rows clip 2 copies, so the seam
+                # is valid and the queue is not refused.
+                strict = json.dumps({"clips": {"1": {"seconds": 7.292, "next": "on", "theme": 1},
+                                               "2": {"seconds": 6.583, "theme": 1},
+                                               "3": {"seconds": 3.0, "theme": 1}}})
+                strict_plan, strict_statuses, _ = nodes.plan_and_statuses(
+                    strict, audio_duration, "Proj", seams.OUTPUT_ROOT, "chain", 864, 480)
+        self.assertEqual((plan[1]["tail"], plan[2]["context"], plan[2]["start_frame"]), (0, 39, 136))
+        self.assertEqual([statuses[clip]["status"] for clip in (1, 2)], ["ready", "ready"])
+        # Each clip delivers its own requested length; the song, not the sum, ends the cut
+        # (`seams.assembly_plan` shortens the last part).
+        self.assertEqual([step["advance"] for step in plan.values()], [175, 153])
+        self.assertEqual((strict_plan[1]["tail"], strict_plan[2]["start_frame"]), (34, 136))
+        self.assertEqual([strict_statuses[clip]["status"] for clip in (1, 2)], ["stale", "ready"])
+        self.assertTrue(strict_statuses[1]["anchor_ok"])
 
     def test_board_file_link_pins_a_take_detaches_a_clip_or_reports_a_missing_file(self):
         step2 = {"frames": 141, "start_frame": 141, "context": 0, "tail": 0}

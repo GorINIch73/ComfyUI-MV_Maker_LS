@@ -51,11 +51,16 @@ def plan_and_statuses(board_data: str, duration: float, project_name: str, targe
                       seam_lane: str = "simple", width: int = 0, height: int = 0):
     """Board -> frame plan plus per-clip take status.
 
-    `link: auto` only needs to know whether a neighbour has been rendered at all, so
-    the plan is a single deterministic pass. Whether that take still matches the plan
-    geometry is checked afterwards and reported as an error instead of silently
-    degrading into different timings. A clip the board unlinked counts as unrendered,
-    and a clip whose board entry names a file counts as rendered through that file.
+    `link: auto` only needs to know whether a neighbour has been rendered at all, so the plan
+    starts as one deterministic pass. Whether that take still matches the plan geometry is
+    checked afterwards, and that answer feeds straight back into the geometry: a tail moves
+    every later clip along the song and shortens the cut. So each pass drops the `auto` tails
+    that leave a successor `stale` or push the cut short of the song
+    (`seams.auto_tails_to_drop`) and replans; only tails are ever removed, so it converges.
+    What survives is checked as an error instead of silently degrading into other timings: an
+    explicit `chain` / `on` join still names the clip to render, and a board that cannot reach
+    the end of the song is reported once, by the settled plan. A clip the board unlinked counts
+    as unrendered, and a clip whose board entry names a file counts as rendered through it.
     """
     board = json.loads(board_data or "{}")
     if not isinstance(board, dict):
@@ -63,10 +68,23 @@ def plan_and_statuses(board_data: str, duration: float, project_name: str, targe
     dirs = _project_dirs(project_name, target_root)
     records = seams.read_takes(dirs["takes"])
     links = seams.board_attachments(board)
-    plan = block_plan(board_data, duration, allow_chain=seam_lane == "chain",
-                      ready=seams.board_ready(links, records, dirs["clips"]))[1]
-    statuses = seams.build_statuses(plan, records, width, height, board.get("pins", {}) or {},
-                                    links, dirs["clips"])
+    pins = board.get("pins", {}) or {}
+    ready = seams.board_ready(links, records, dirs["clips"])
+
+    def plan_pass(dropped: set[int], speculative: bool) -> dict:
+        return block_plan(board_data, duration, allow_chain=seam_lane == "chain",
+                          ready=ready, no_tail=dropped, stop_at_board_end=speculative)[1]
+
+    dropped: set[int] = set()
+    while True:
+        plan = plan_pass(dropped, True)
+        statuses = seams.build_statuses(plan, records, width, height, pins, links, dirs["clips"])
+        demoted = seams.auto_tails_to_drop(plan, statuses, duration * seams.FPS) - dropped
+        if not demoted:
+            break
+        dropped |= demoted
+    plan = plan_pass(dropped, False)
+    statuses = seams.build_statuses(plan, records, width, height, pins, links, dirs["clips"])
     seams.require_valid_anchors(plan, statuses)
     return plan, statuses, records
 
