@@ -445,8 +445,12 @@ function seamControls(node, board, entry, primary, segment, ui) {
 async function fetchSeamStatus(node, key = "") {
     const ui = node?._h3DirectorUI;
     if (!ui || !chainLane(node) || !api?.fetchApi) return;
+    const [project, targetRoot] = JSON.parse(projectKey(node));
     const params = new URLSearchParams({
-        project: String(widget(node, "project_name")?.value ?? ""),
+        project,
+        // The route plans from the files in this root; without it it falls back to the
+        // default root and mirrors takes that are not the ones this board renders.
+        target_root: targetRoot,
         board: String(widget(node, "board_data")?.value ?? ""),
         song_seconds: String(ui.duration || 0),
         seam_lane: "chain",
@@ -454,14 +458,30 @@ async function fetchSeamStatus(node, key = "") {
     try {
         const response = await api.fetchApi(`/mvls_ls/status?${params}`);
         const data = await response.json?.();
-        ui.seam = data && typeof data === "object" ? data : { error: "the status reply could not be read" };
+        const reply = data && typeof data === "object" ? data : { error: "the status reply could not be read" };
+        // An error carries no plan, but erasing the last settled geometry for this same board
+        // would drop its ready set too: every seam would fall back to a hard cut and the
+        // preview would move by seconds. Keep the geometry and surface the error beside it.
+        ui.seam = reply.error && ui.seamKey === key && ui.seam?.clips
+            ? { ...reply, clips: ui.seam.clips }
+            : reply;
         // The plan is only mirrorable while the board it was computed for is still current.
         ui.seamKey = key && key === ui.settingsKey ? key : "";
     } catch (error) {
         ui.seam = { error: String(error?.message ?? error) };
         ui.seamKey = "";
     }
-    renderDirector(node, true);
+    // The reply is the plan the queue will render: a measured take length, the gap a finished
+    // successor leaves and the auto tails it dropped all move this clip's cut interval and
+    // every offset after it. Re-plan before drawing, or the preview keeps its own guess while
+    // the render follows these numbers. The plan closure belongs to the board that asked, so
+    // it still accepts this key after render wrote its link/next defaults into the board; the
+    // re-plan must not ask for the same status again.
+    if (ui.seamKey && ui.duration && typeof ui.applyPlan === "function") {
+        ui.applyPlan(ui.duration, false);
+    } else {
+        renderDirector(node, true);
+    }
 }
 
 function durationOverridesKey(board) {
@@ -555,13 +575,19 @@ async function fetchClipFiles(node) {
     } catch (error) {
         failure = String(error?.message ?? error);
     }
+    const filesSignature = (list) => (list ?? [])
+        .map((file) => `${file.name}|${file.created ?? ""}`).join("\n");
+    const before = filesSignature(ui.files);
     ui.filesKey = projectKey(node);
     ui.filesFetchedAt = Date.now();
     ui.files = Array.isArray(data?.files) ? data.files : [];
     ui.clipsDir = String(data?.clips_dir ?? "");
     ui.clipsSubfolder = String(data?.subfolder ?? "");
     ui.filesError = failure;
-    renderDirector(node);
+    // A take that just finished is a new ready neighbour for the seams: re-plan from the
+    // server rather than keep drawing the pre-render guess until some control is touched.
+    if (chainLane(node) && filesSignature(ui.files) !== before) refreshDirector(node, true);
+    else renderDirector(node);
 }
 
 function clipFileLink(entry, files, primary) {
@@ -1070,9 +1096,11 @@ function fitDurations(node, indexes = null, fromServer = true) {
     if (!count) return { fitted: 0, changed: 0 };
     const settledFit = fromServer && ui.seamKey === ui.settingsKey ? (ui.seam?.fit ?? null) : null;
     const board = parseBoard(node);
+    // A manual fit describes a board the settled reply was not computed for, so it must use
+    // the board's own arithmetic; otherwise the old advance snaps the new seconds back.
     const segments = settledFit ? null : timelinePlan(
         ui.duration, numericSetting(node, "clip_seconds", 7), board, isSimpleDirector(node),
-        seamReady(ui), chainLane(node), settledAnchors(ui));
+        seamReady(ui), chainLane(node), fromServer ? settledAnchors(ui) : new Map());
     const delivered = (index) => {
         const settledSeconds = Number(settledFit?.[String(index)]);
         if (Number.isFinite(settledSeconds) && settledSeconds > 0) return settledSeconds;
@@ -1719,7 +1747,7 @@ function renderDirector(node, force = false) {
     fitPromptEditor(node, prompt);
 }
 
-function refreshDirector(node, force = false) {
+function refreshDirector(node, force = false, fetchStatus = true) {
     const ui = node._h3DirectorUI;
     if (!ui) return;
     const filename = songFilename(node);
@@ -1752,7 +1780,9 @@ function refreshDirector(node, force = false) {
         renderDirector(node, true);
         return;
     }
-    const applyDuration = (duration) => {
+    // Kept on the UI so an async status reply can re-plan with the settled geometry without
+    // recomputing a settings key that render just changed by writing link/next defaults back.
+    const applyDuration = ui.applyPlan = (duration, allowFetch = fetchStatus) => {
         if (ui.settingsKey !== settingsKey) return;
         ui.duration = duration;
         ui.timeline = timelinePlan(duration, clipSeconds, board, isSimpleDirector(node),
@@ -1820,7 +1850,7 @@ function refreshDirector(node, force = false) {
                 + (trimmed.length ? `; ${trimmed.join("; ")}` : "")
                 + (measured.length ? `; ${measured.join("; ")}` : "")
                 + (pinned.length ? `; ${pinned.join("; ")}` : "");
-            void fetchSeamStatus(node, settingsKey);
+            if (allowFetch) void fetchSeamStatus(node, settingsKey);
         } else if (isSimpleDirector(node)) {
             ui.status.textContent = `${filename} — ${formatTime(duration)} — ${ui.clipCount} clips; edit each clip's duration below (H3 frame aligned, up to 10 actual seconds).`;
         } else {

@@ -3,7 +3,7 @@ import vm from "node:vm";
 import assert from "node:assert/strict";
 
 const source = readFileSync(new URL("../web/h3_studio_director_ls.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "");
-const context = vm.createContext({ app: { registerExtension() {} }, api: {}, console, setTimeout, clearTimeout });
+const context = vm.createContext({ app: { registerExtension() {} }, api: {}, console, setTimeout, clearTimeout, URLSearchParams });
 vm.runInContext(source, context);
 const evaluate = code => vm.runInContext(code, context);
 assert.equal(evaluate("isDirector({type:'MiniMaxH3SimpleDirectorLS'})"), true);
@@ -113,6 +113,7 @@ evaluate("auto._h3DirectorUI.seam={fit:{'1':8,'2':8.875,'3':5.166667},clips:{"
     + "2:{frames:226,context:5,tail:0,advance:213,measured:0,anchor_trim:34,clamped:-8,clip_status:{status:'empty'}},"
     + "3:{frames:124,context:0,tail:0,advance:124,measured:124,anchor_trim:0,clamped:0,clip_status:{status:'ready',take:1}}}};"
     + "auto._h3DirectorUI.seamKey=auto._h3DirectorUI.settingsKey;"
+    + "auto._h3Settled=auto._h3DirectorUI.seam;"
     + "refreshDirector(auto,true);");
 assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance,s.outStartFrame,s.block]))"),
     JSON.stringify([[0, 0, 192, 0, 1], [5, 0, 213, 192, 1], [0, 0, 124, 405, 2]]));
@@ -122,6 +123,35 @@ assert.match(evaluate("auto._h3DirectorUI.status.textContent"),
     /clip 2: the rendered clip 3 holds .* so this one fills exactly 213f \(-8f off its field\)/);
 assert.match(evaluate("seamSummary(2, auto._h3DirectorUI.timeline[1], auto._h3DirectorUI.seam)"),
     /clip 3's take pins it to 213f \(-8f off the field\)/);
+// The status reply arrives on its own, after the board was already drawn: it has to re-plan
+// the timeline (and therefore the audio window) without waiting for another board edit.
+evaluate("auto._h3DirectorUI.seam=auto._h3Settled;auto._h3DirectorUI.seamKey='';"
+    + "var raw=parseBoard(auto);for(const c of Object.values(raw.clips)){delete c.link;delete c.next;}"
+    + "saveBoard(auto,raw);refreshDirector(auto,true);");
+assert.equal(evaluate("auto._h3DirectorUI.timeline[1].advance"), 221);
+// renderDirector writes the link/next defaults back before the reply lands, so the board a
+// fresh refresh would parse no longer matches the key the status was requested with.
+evaluate("var norm=parseBoard(auto);"
+    + "for(let i=1;i<=auto._h3DirectorUI.clipCount;i++)ensureClip(norm,i);saveBoard(auto,norm);");
+evaluate("api.fetchApi=async(url)=>{api._statusUrl=url;return({json:async()=>auto._h3Settled});};");
+await evaluate("fetchSeamStatus(auto, auto._h3DirectorUI.settingsKey)");
+// The plan must come from the same folder as the clip files, or the preview mirrors another
+// project's takes (the default root) while the render reads this board's.
+assert.match(evaluate("api._statusUrl"), /target_root=video%2Fh3_music_video_studio_ls/);
+assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.advance,s.outStartFrame]))"),
+    JSON.stringify([[192, 0], [213, 192], [124, 405]]));
+// The audio panel reads this window, so what is heard has to end where the assembled cut ends.
+assert.equal(evaluate("JSON.stringify(Object.entries(audioPreviewWindow(auto._h3DirectorUI.timeline[1]).cut).map(([k,v])=>[k,Math.round(v*24)]))"),
+    JSON.stringify([["start", 192], ["end", 405]]));
+evaluate("delete api.fetchApi;");
+// An error reply (a stale take, a plan that cannot settle) must not erase that geometry:
+// losing the ready set would turn every seam into a hard cut and move the preview again.
+evaluate("api.fetchApi=async()=>({json:async()=>({error:'clip 3 is stale'})});");
+await evaluate("fetchSeamStatus(auto, auto._h3DirectorUI.settingsKey)");
+assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.advance,s.outStartFrame]))"),
+    JSON.stringify([[192, 0], [213, 192], [124, 405]]));
+assert.match(evaluate("auto._h3DirectorUI.seam.error"), /stale/);
+evaluate("delete api.fetchApi;");
 // A reply for a different board is stale: the panel goes back to its own optimistic geometry,
 // which only anchors on the clips its status reply reported as ready (clip 2 is empty).
 evaluate("auto._h3DirectorUI.seamKey='other-board';refreshDirector(auto,true);");
@@ -159,6 +189,33 @@ assert.equal(evaluate("JSON.stringify(Object.entries(audioPreviewWindow(anchored
 evaluate("var plain = timelinePlan(22, 9.4, {version:3,clips:{1:{seconds:9.4}}}, false, new Set(), true)[0];");
 assert.equal(evaluate("audioPreviewWindow(plain).default"), "span");
 assert.equal(evaluate("Math.abs(audioPreviewWindow(plain).cut.end-audioPreviewWindow(plain).span.end)<1e-9"), true);
+// Typing a longer duration must be planned from the board, not from the reply computed for
+// the old seconds: the old settled advance would snap the field straight back. An 8 s clip
+// with a 39-frame head still has to fit one 226-frame run: 226 - 39 = 187 f = 7.791667 s.
+evaluate(`
+    var song5 = {widgets:[{name:'audio',value:'song5.mp3'}]};
+    var graph5 = {links:{5:{origin_id:5}},getNodeById:id=>song5,setDirtyCanvas(){}};
+    var widen = {type:'MiniMaxH3SimpleDirectorLS',graph:graph5,inputs:[{name:'master_audio',link:5}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:11,take:1},clips:{
+            1:{seconds:7,link:'auto',next:'auto'},2:{seconds:7,link:'auto',next:'auto'},
+            3:{seconds:7,link:'auto',next:'auto'},4:{seconds:7,link:'auto',next:'auto'}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:4},
+        {name:'project_name',value:'Proj'},{name:'seam_lane',value:'chain'}],
+        _h3DirectorUI:{selected:new Set([4]),status:{},settingsKey:''}};
+    renderDirector=()=>{};
+    durationCache.set('song5.mp3',30);
+    refreshDirector(widen,true);
+    widen._h3DirectorUI.seam={clips:{
+        1:{frames:175,context:0,tail:0,advance:175,measured:175,clip_status:{status:'ready',take:1}},
+        2:{frames:192,context:39,tail:0,advance:153,measured:153,clip_status:{status:'ready',take:1}},
+        3:{frames:209,context:39,tail:0,advance:170,measured:170,clip_status:{status:'ready',take:1}},
+        4:{frames:209,context:39,tail:0,advance:170,measured:170,clip_status:{status:'ready',take:1}}}};
+    widen._h3DirectorUI.seamKey=widen._h3DirectorUI.settingsKey;
+    refreshDirector(widen,true);
+    var wider=parseBoard(widen); wider.clips['4'].seconds=8; saveBoard(widen,wider);
+    fitDurations(widen,[4],false);
+`);
+assert.equal(evaluate("parseBoard(widen).clips['4'].seconds"), 7.791667);
 // Queue order: a tail pin renders the successor first; anchors that feed each other
 // in one batch are reported instead of deadlocking.
 assert.equal(evaluate("JSON.stringify(queueOrder([{index:1,context:0,tail:34},{index:2,context:0,tail:0}],[1,2],new Set()).ordered)"), "[2,1]");
