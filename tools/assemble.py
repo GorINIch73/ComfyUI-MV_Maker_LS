@@ -85,11 +85,13 @@ def main(argv=None) -> int:
     # the frames the footage actually carries, the same numbers the Director plans with.
     contributions = seams.measured_contributions(dirs["clips"], records, links, ready)
     starts = seams.recorded_placements(records, ready, pins, links)
+    exact_takes = seams.exact_takes(records, ready, pins=pins, links=links)
 
     def plan_pass(dropped: set[int], speculative: bool) -> dict:
         return core.block_plan(board, float(duration), allow_chain=True, ready=ready,
                                no_tail=dropped, stop_at_board_end=speculative,
-                               measured=contributions, starts=starts)[1]
+                               measured=contributions, starts=starts,
+                               exact_takes=exact_takes)[1]
 
     # The same fixed point the Director plans with: an `auto` tail that leaves a successor off
     # its take, or the cut short of the song, is dropped instead of cutting the master song

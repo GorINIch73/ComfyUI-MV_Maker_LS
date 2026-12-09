@@ -17,6 +17,13 @@ def h3_frame_length(seconds: float, fps: float = 24.0) -> int:
     return lower if target - lower <= upper - target else upper
 
 
+def h3_frame_length_ceil(seconds: float, fps: float = 24.0) -> int:
+    """Smallest legal H3 17k+5 run that still covers `seconds`."""
+    target = max(5.0, float(seconds) * float(fps))
+    step = max(0, math.ceil((target - 5.0) / 17.0 - 1e-9))
+    return 5 + step * 17
+
+
 def resolve_director_board(board_text: str, selected_clip: int) -> dict:
     """Resolve one clip from the visual director's persisted board state."""
     try:
@@ -170,7 +177,8 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
                tail_default: int = DEFAULT_TAIL_FRAMES,
                no_tail=(), stop_at_board_end: bool = False,
                measured: dict[int, int] | None = None,
-               starts: dict[int, dict] | None = None) -> tuple[str, dict[int, dict]]:
+               starts: dict[int, dict] | None = None,
+               exact_takes=None) -> tuple[str, dict[int, dict]]:
     """Frame plan for the clip board: durations, song offsets, blocks and seams.
 
     The board's per-clip `seconds` is the clip's own interval on the timeline: the frames it
@@ -228,6 +236,7 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
     defaults = board.get("default", {}) or {}
     ready = {int(item) for item in ready}
     no_tail = {int(item) for item in no_tail}
+    exact_takes = {int(item) for item in (exact_takes or ())}
     plan = {}
     out_start = 0
     block = 1
@@ -252,13 +261,37 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
                     f"clip {index} asks for a seam anchor; the Chain workflow lane is required to feed it")
             link, next_mode = "cut", "off"
 
+        # Frame-exact cut: only with an explicit hard cut on the right. The generated run is
+        # the smallest legal one that covers the request, and its tail is trimmed at save
+        # time; a successor feeding a head anchor from that latent cannot exist then, so the
+        # next clip's link has to be `cut` too. The Simple lane has no Seam Trim node, so it
+        # keeps the H3 grid.
+        successor_entry = clips.get(str(index + 1))
+        successor_link = "cut"
+        if allow_chain and isinstance(successor_entry, dict):
+            successor_link = _mode(({**defaults, **successor_entry}).get("link", DEFAULT_LINK),
+                                   LINK_MODES, index + 1, "link")
+        exact = allow_chain and next_mode == "off" and successor_link == "cut"
+        wanted_frames = int(round(requested_seconds * 24.0))
+
         # The board's `seconds` is the clip's own interval on the timeline: exactly the frames
         # it contributes to the cut. Both anchors are conditioned material rendered on top of
         # that and trimmed back out, so the generated run is `cut + head + tail` and the
         # timeline length is what the clip plays for.
         head_want = 0
         if link in ("chain", "auto") and index > 1:
-            if index - 1 in ready:
+            previous_step = plan.get(index - 1)
+            previous_exact = (index - 1) in exact_takes or bool(
+                previous_step and previous_step.get("exact") and previous_step.get("measured", 0) > 0)
+            if previous_exact:
+                # That take was trimmed past its latent end, so there are no rows a head
+                # anchor could copy without repeating or skipping frames: a hard cut.
+                if link == "chain":
+                    raise ValueError(
+                        f"clip {index} continues clip {index - 1}, but that take ends on a "
+                        "frame-exact cut; set this clip to cut, or give the predecessor a "
+                        "grid-aligned length")
+            elif index - 1 in ready:
                 head_want = max(0, int(merged.get("context", head_default) or 0))
             elif link == "chain":
                 raise ValueError(f"clip {index} chains clip {index - 1}, which has no ready take")
@@ -274,7 +307,9 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
                 raise ValueError(f"clip {index} pins clip {index + 1}, which has no ready take")
         head_wanted, tail_wanted = head_want, tail_want
 
-        uncapped = h3_frame_length(requested_seconds + (head_want + tail_want) / 24.0)
+        uncapped = (h3_frame_length_ceil(requested_seconds + (head_want + tail_want) / 24.0)
+                    if exact else
+                    h3_frame_length(requested_seconds + (head_want + tail_want) / 24.0))
         frames = min(MAX_GENERATION_FRAMES, uncapped)
         # The anchors are wants: whatever the run cannot carry comes off the tail first and
         # then the head, so a clip never loses its last H3 period to an over-long anchor.
@@ -293,20 +328,21 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
         # back, the head keeping as much of its wanted length as fits and the tail giving way in
         # whole latent cycles. A join the board demanded is not traded away: a chained head
         # keeps at least the smallest legal run, and an explicit `next: on` keeps its pin.
+        # An exact cut has already sized the run to cover the request, so it keeps the anchors.
         anchor_trim = 0
-        wanted_frames = int(round(requested_seconds * 24.0))
-        own = (nearest_cycle(wanted_frames) if head
-               else min(h3_frame_length(requested_seconds), MAX_GENERATION_FRAMES))
-        if frames - head - tail < own:
-            room = frames - own
-            if room >= (MIN_ANCHOR_FRAMES if head else 0):
-                shorter_head = snap_run(head_want, room) if head_want else 0
-                shorter_tail = snap_tail(tail_want, room - shorter_head) if tail_want else 0
-                keeps_head = shorter_head >= MIN_ANCHOR_FRAMES if head_want else True
-                keeps_pin = not (next_mode == "on" and shorter_tail < tail)
-                if keeps_head and keeps_pin:
-                    anchor_trim = max(0, head + tail - shorter_head - shorter_tail)
-                    head, tail = shorter_head, shorter_tail
+        if not exact:
+            own = (nearest_cycle(wanted_frames) if head
+                   else min(h3_frame_length(requested_seconds), MAX_GENERATION_FRAMES))
+            if frames - head - tail < own:
+                room = frames - own
+                if room >= (MIN_ANCHOR_FRAMES if head else 0):
+                    shorter_head = snap_run(head_want, room) if head_want else 0
+                    shorter_tail = snap_tail(tail_want, room - shorter_head) if tail_want else 0
+                    keeps_head = shorter_head >= MIN_ANCHOR_FRAMES if head_want else True
+                    keeps_pin = not (next_mode == "on" and shorter_tail < tail)
+                    if keeps_head and keeps_pin:
+                        anchor_trim = max(0, head + tail - shorter_head - shorter_tail)
+                        head, tail = shorter_head, shorter_tail
 
         measured_frames = int((measured or {}).get(index, 0) or 0) if index in ready else 0
         # A finished successor holds its recorded place on the song. An unrendered clip
@@ -326,7 +362,15 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
 
         if head == 0 and index > 1:
             block += 1
-        advance = measured_frames if measured_frames > 0 else frames - head - tail
+        if measured_frames > 0:
+            advance = measured_frames
+        elif exact and not clamped:
+            advance = min(wanted_frames, frames - head)
+        else:
+            advance = frames - head - tail
+        advance = max(0, advance)
+        # Frames the take keeps beyond its cut: the Seam Trim node drops them from the tail.
+        drop_tail = max(0, frames - head - tail - advance)
         start_frame = out_start - head
         plan[index] = {
             "frames": frames,
@@ -334,6 +378,8 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
             "tail": tail,
             "trim": head + tail,
             "advance": advance,
+            "exact": exact or (index in exact_takes),
+            "drop_tail": drop_tail,
             "start_frame": start_frame,
             "start_seconds": start_frame / 24.0,
             "out_start_frame": out_start,
@@ -368,3 +414,43 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
 def explicit_board_timing(board_data: str, song_duration: float) -> tuple[str, dict[int, int]]:
     normalized, plan = block_plan(board_data, song_duration)
     return normalized, {index: step["frames"] for index, step in plan.items()}
+
+
+def plan_notes(plan: dict[int, dict]) -> list[str]:
+    """Per-clip reasons the board's numbers are not exactly what was asked for.
+
+    These are the notes the Director keeps out of its one-line status; the CLIP TIMING
+    STATUS output carries them in full.
+    """
+    notes = []
+    exact_hint = False
+    for clip in sorted(plan):
+        step = plan[clip]
+        short = int(step.get("short_by", 0) or 0)
+        if short > 0:
+            asked = (int(step["advance"]) + short) / 24.0
+            reason = "one 226f run cannot carry both" if step.get("capped") else "H3 grid rounding"
+            notes.append(f"clip {clip}: {step['advance'] / 24.0:.3f}s in the cut of the "
+                         f"{asked:.3f}s asked ({reason})")
+            exact_hint = exact_hint or not step.get("exact")
+        trim = int(step.get("anchor_trim", 0) or 0)
+        if trim > 0:
+            notes.append(f"clip {clip}: keeps its {step['advance'] / 24.0:.3f}s and gives "
+                         f"{trim}f of anchors back (head {step['context']}, tail {step['tail']})")
+        measured = int(step.get("measured", 0) or 0)
+        generated = int(step["frames"]) - int(step["context"]) - int(step["tail"])
+        if measured > 0 and not step.get("exact") and measured != generated:
+            notes.append(f"clip {clip}: its take measures {measured}f, not the {generated}f "
+                         "the board would generate, so the clips after it sit on the real frames")
+        drop = int(step.get("drop_tail", 0) or 0)
+        if step.get("exact") and drop > 0:
+            notes.append(f"clip {clip}: frame-exact cut trims {drop}f from the generated tail")
+        clamped = int(step.get("clamped", 0) or 0)
+        if clamped:
+            notes.append(f"clip {clip}: the rendered clip {clip + 1} holds "
+                         f"{step['out_start_frame'] / 24.0:.3f}s, so this one fills exactly "
+                         f"{step['advance']}f ({clamped:+d}f off its field)")
+    if exact_hint:
+        notes.append("for a frame-exact trim set the clip's Pin the next clip to off and "
+                     "the next clip's Seam before to cut")
+    return notes

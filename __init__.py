@@ -7,6 +7,8 @@ except ModuleNotFoundError:
 else:
     if __package__:
         from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+        from .live_preview import install as _install_live_preview
+        _install_live_preview()
     else:
         NODE_CLASS_MAPPINGS = {}
         NODE_DISPLAY_NAME_MAPPINGS = {}

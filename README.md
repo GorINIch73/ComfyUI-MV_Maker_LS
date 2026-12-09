@@ -102,10 +102,13 @@ with no take yet, sitting between two finished neighbours, is planned to fill ex
 between them: generating or re-rolling it cannot move either neighbour, and nothing after them
 needs a new take. A gap that no single H3 run can fill is reported as an error naming the two
 clips, because either the successor's take or the interval has to change; clips with nothing
-rendered around them still follow the board's own durations. The status line names every case
-where a board number and the cut differ — a run too small for the request and its anchors,
-anchors given back, a take that measures another length, a clip pinned into a neighbour's gap —
-and `⤓ FIT DURATIONS TO THE CUT` writes the delivered lengths back into the board. A duration
+rendered around them still follow the board's own durations. The one-line Director status
+stays compact: it shows the song, clip/block count, cut length, and the actionable take
+states (stale, unlinked, errors), then points at the **CLIP TIMING STATUS** output, which
+names every case where a board number and the cut differ — a run too small for the request
+and its anchors, anchors given back, a take that measures another length, an exact cut's
+trimmed tail, a clip pinned into a neighbour's gap — and `⤓ FIT DURATIONS TO THE CUT` writes
+the delivered lengths back into the board. A duration
 field also rewrites itself to the exact value on commit, so the field, the timeline, the audio
 preview, the queue order and the render all hold one number.
 
@@ -170,6 +173,21 @@ scrubbing to a join is instant. Its soundtrack is the generated audio of the par
 master song, because the assembled file hides what the model actually produced across a
 seam. The player needs `ffmpeg` and `ffprobe`; a take without a record (the Simple lane
 writes none) has no geometry to honour and is played whole.
+
+While a clip samples, the same player shows the take forming. Every sampling step's video
+latent is decoded with H3's tiny TAE (`models/vae_approx/taeh3.safetensors`, read as the
+2D decoder it is) or, without one, with the latent format's RGB factors; trimmed to the
+head/tail the Director planned for that clip, so the preview has the finished take's own
+length; and encoded as a short silent MP4 on a worker thread. Each step replaces the last
+without restarting playback, so a bad take is visible long before the VAE decode, and
+**■ STOP RENDER** interrupts the sampler after its current step. When the run succeeds the
+player stops the live loop and loads the finished take into the same window (playing it
+when the browser allows sound, otherwise paused with PLAY). VHS save nodes normally
+autoplay their own preview after each render; in a graph that has this Director or Player
+their `videopreview` is kept paused, so the Clip Player stays the one playback surface
+(right-click the save node → **Resume preview** to watch one). This is a Python hook
+(`live_preview.py`) installed at startup, not ComfyUI's live-preview setting: it needs
+PyAV (`av`) in ComfyUI's environment and one ComfyUI restart after installing.
 
 Served by `GET /mvls_ls/clips` (folder contents and take records), `POST /mvls_ls/preview`
 (`project`, `target_root`, `clips`, `trim`) and `GET /mvls_ls/media?path=` (range-aware
@@ -255,9 +273,19 @@ the sampler hears stays selectable in the same panel. Generations stay within te
 seconds: one run is capped at 226 frames (about 9.417 seconds), so a long clip plus its
 anchors cannot always fit — the plan then reports the lost frames (`short_by`, of which
 `capped` come from that ceiling) and the Director names the clips affected. Shorten the clip or
-its anchors to get the requested length back. Precise timing is
-stored in the clip table and node connections. MP3 preview seeking is rounded to
-0.1 seconds; generation timing remains frame aligned.
+its anchors to get the requested length back.
+
+The duration field's up/down arrows walk the lengths the cut can really deliver, not 0.01 s
+of a request the fit then discards: one frame (1/24 s) per click on an exact cut, the next
+H3 grid value otherwise. For a frame-exact length set the clip's **Pin the next clip** to
+`off` and the next clip's **Seam before this clip** to `cut`: the generated run then covers
+the request and Seam Trim drops the extra tail frames, so 6.2 s stays 6.208 s instead of
+snapping to 5.875/6.583 s. That join is a hard cut — a successor cannot copy a head anchor
+from a take whose latent ends past its cut. This trimming needs the Chain lane (its Seam
+Trim node); the Simple lane keeps the H3 grid.
+
+Precise timing is stored in the clip table and node connections. MP3 preview seeking is
+rounded to 0.1 seconds; generation timing remains frame aligned.
 
 Rendered clips are saved under:
 

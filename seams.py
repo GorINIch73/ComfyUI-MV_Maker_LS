@@ -185,9 +185,19 @@ def make_take_record(clip: int, take: int, step: dict, width: int, height: int,
     record = dict(zip(_FINGERPRINT_KEYS, plan_fingerprint(step, width, height, fps)))
     advance = step.get("advance", step["frames"] - step["context"] - step["tail"])
     record.update({"clip": int(clip), "take": int(take), "advance": int(advance),
+                   "exact": bool(step.get("exact", False)),
                    "latent": str(latent), "mp4": str(mp4),
                    "prompt_hash": prompt_hash(prompt), "created": str(created)})
     return record
+
+
+def _chosen_record(clip, mine, take, links):
+    if take is None:
+        attached = str((links or {}).get(clip, {}).get("file", "")).strip()
+        take = attached_take(attached) if attached else 0
+    chosen = next((record for record in mine
+                   if int(record.get("take", -1)) == take), None) if take else None
+    return chosen or newest_of(mine)
 
 
 def recorded_placements(records, ready=None, pins=None, links=None) -> dict[int, dict]:
@@ -206,13 +216,7 @@ def recorded_placements(records, ready=None, pins=None, links=None) -> dict[int,
     placements = {}
     for clip in sorted(clips):
         mine = [record for record in records if int(record.get("clip", -1)) == clip]
-        take = wanted.get(clip)
-        if take is None:
-            attached = str((links or {}).get(clip, {}).get("file", "")).strip()
-            take = attached_take(attached) if attached else 0
-        chosen = next((record for record in mine
-                       if int(record.get("take", -1)) == take), None) if take else None
-        chosen = chosen or newest_of(mine)
+        chosen = _chosen_record(clip, mine, wanted.get(clip), links)
         if not chosen:
             continue
         frames, context, tail = (int(chosen.get(key, 0) or 0)
@@ -223,6 +227,27 @@ def recorded_placements(records, ready=None, pins=None, links=None) -> dict[int,
         placements[clip] = {"start_frame": int(chosen.get("start_frame", 0) or 0),
                             "context": context, "advance": advance}
     return placements
+
+
+def exact_takes(records, ready=None, pins=None, links=None) -> set[int]:
+    """Clips whose chosen take was saved with a frame-exact cut.
+
+    The recorded file ends before its generated latent does, so a successor cannot copy a
+    head anchor from it: those joins are hard cuts.
+    """
+    wanted = {int(key): int(value) for key, value in (pins or {}).items()
+              if str(key).lstrip("-").isdigit() and str(value).lstrip("-").isdigit()}
+    clips = {int(record["clip"]) for record in records
+             if str(record.get("clip", "")).lstrip("-").isdigit()}
+    if ready is not None:
+        clips &= {int(item) for item in ready}
+    found = set()
+    for clip in sorted(clips):
+        mine = [record for record in records if int(record.get("clip", -1)) == clip]
+        chosen = _chosen_record(clip, mine, wanted.get(clip), links)
+        if chosen and chosen.get("exact"):
+            found.add(clip)
+    return found
 
 
 def fingerprints_match(planned: tuple, recorded: tuple | None) -> bool:
@@ -369,16 +394,21 @@ def anchor_paths(statuses: dict, plan: dict, clip: int) -> dict:
             "anchor_next": int(clip + 1) if step["tail"] > 0 else 0}
 
 
-def trim_window(total_frames: int, head: int, tail: int, sample_rate: int, fps: int = FPS) -> dict:
+def trim_window(total_frames: int, head: int, tail: int, sample_rate: int, fps: int = FPS,
+                drop_tail: int = 0) -> dict:
     """Frame-exact window kept from a rendered clip, plus the matching audio samples.
 
     Both stream bounds come from absolute frame numbers, so rounding never accumulates
     down a chain, and picture cannot drift from sound by the dropped head length.
+    `drop_tail` trims extra frames a frame-exact cut does not keep; it is not a seam
+    anchor and is never handed to a successor.
     """
     total_frames, head, tail = int(total_frames), int(head), int(tail)
-    if head < 0 or tail < 0 or head + tail > total_frames - 1:
-        raise ValueError(f"cannot keep a window of {total_frames} frames while dropping {head}+{tail}")
-    end = total_frames - tail
+    drop_tail = max(0, int(drop_tail))
+    if head < 0 or tail < 0 or head + tail + drop_tail > total_frames - 1:
+        raise ValueError(f"cannot keep a window of {total_frames} frames while dropping "
+                         f"{head}+{tail}+{drop_tail}")
+    end = total_frames - tail - drop_tail
     return {"frame_start": head, "frame_end": end, "frames": end - head,
             "sample_start": int(round(head / float(fps) * int(sample_rate))),
             "sample_end": int(round(end / float(fps) * int(sample_rate)))}

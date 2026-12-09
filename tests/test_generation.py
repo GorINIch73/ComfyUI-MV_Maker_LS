@@ -121,6 +121,10 @@ class GenerationTests(unittest.TestCase):
                 self.assertIn(lid, ns[src]["outputs"][out]["links"])
                 self.assertEqual(ns[dst]["inputs"][inp]["link"], lid)
             for n in ns.values():
+                if n["type"] == "MiniMaxH3StudioTakeFilenamePrefixLS":
+                    # The clip MP4 lands wherever this socket points, so it must carry
+                    # the Director's target_root, not the node's default widget.
+                    self.assertNotIn(None, [i["link"] for i in n["inputs"] if i["name"] == "target_root"])
                 self.assertNotIn("FolderAssembler", n["type"])
                 self.assertNotIn("FaceRefine", n["type"])
                 self.assertNotIn("widgets_values_named", n)
@@ -409,7 +413,7 @@ class GenerationTests(unittest.TestCase):
                                       "2": {"seconds": 9.4, "link": "chain", "theme": 1,
                                             "prompt": "second"}}})
         with tempfile.TemporaryDirectory() as tmp:
-            dirs = seams.project_dirs(tmp, "Proj")
+            dirs = seams.project_dirs(tmp, "Proj", "video/x")
             plan = core.block_plan(board, 13.0, allow_chain=True, ready={1, 2})[1]
             for clip, step in plan.items():
                 seams.write_take(dirs["takes"], seams.make_take_record(
@@ -417,7 +421,7 @@ class GenerationTests(unittest.TestCase):
             with patch.object(nodes.folder_paths, "get_output_directory", return_value=tmp, create=True):
                 result = nodes.MiniMaxH3SimpleDirectorLS().direct(
                     audio, 2, "Proj", board, "song.mp3", theme_1={"name": "bank"},
-                    seam_lane="chain", canvas_width=1088, canvas_height=1920)
+                    seam_lane="chain", target_root="video/x", canvas_width=1088, canvas_height=1920)
         # The explicit `next: on` pin costs clip 1 its last frames (192 of the 226 it asked
         # for); clip 2 keeps its own interval and copies only the 5-frame head that fits.
         self.assertEqual(result[0:3], (2, 187 / 24, 226))
@@ -425,6 +429,8 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(result[13:15], ("ready", 413))
         self.assertEqual(result[15]["anchor_takes"], {1: 4})
         self.assertEqual(result[15]["neighbours"]["1"]["out_start_frame"], 0)
+        # The clip prefix node reads this port; without it its clips land in the default root.
+        self.assertEqual(result[16], "video/x")
 
     def test_retaking_a_clip_keeps_its_rendered_successor_on_its_own_take(self):
         # clip 1 was rendered before clip 2 existed, so it carries no tail; clip 2 was then

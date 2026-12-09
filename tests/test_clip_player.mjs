@@ -5,7 +5,7 @@ import vm from "node:vm";
 import assert from "node:assert/strict";
 
 const source = readFileSync(new URL("../web/h3_clip_player_ls.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "");
-const context = vm.createContext({ app: { registerExtension() {} }, api: {}, console, setTimeout, clearTimeout });
+const context = vm.createContext({ app: { registerExtension() {} }, api: {}, console, setTimeout, clearTimeout, atob, Blob, URL });
 vm.runInContext(source, context);
 const evaluate = code => vm.runInContext(code, context);
 
@@ -39,4 +39,47 @@ assert.equal(evaluate("selectionText(new Set([3,1,2]))"), "1,2,3");
 assert.equal(evaluate("JSON.stringify([...parseSelection('4, 2 ,x', new Set([1,2,3]))])"), "[2]");
 assert.equal(evaluate("formatSize(2 * 1024 * 1024)"), "2.0 MB");
 assert.equal(evaluate("formatClock(39 / 24)"), "00:01.625");
-console.log("Clip Player: clips come only from rendered files, the newest take record wins, a file without a record is played whole, seam windows and selection round-trip.");
+// Live sampling: a step's MP4 takes over the result player and the stop button is shown;
+// PLAY puts the rendered take back. The clip is a blob, so only the state is asserted.
+evaluate(`
+    var liveUi = {
+        liveVideo: {style:{}, pause(){}, removeAttribute(){}, load(){},
+                    play(){ return Promise.resolve(); }, currentTime: 1.2, duration: 7.0},
+        video: {style:{}, pause(){}},
+        liveActive: false, liveUrl: "", liveStep: "", message: "",
+    };
+    showLiveFrame(liveUi, {image: "AAAA", mime: "video/mp4", step: 3, total: 20, frames: 179, fps: 24, clip: 4});
+`);
+assert.equal(evaluate("liveUi.liveActive"), true);
+assert.equal(evaluate("liveUi.liveClip"), 4);
+assert.equal(evaluate("liveUi.liveVideo.style.display"), "block");
+assert.equal(evaluate("liveUi.video.style.display"), "none");
+assert.equal(evaluate("liveUi.liveStep"), "3/20");
+assert.match(evaluate("liveUi.message"), /live render — step 3\/20 \(179f at 24 fps\)/);
+assert.match(evaluate("liveUi.liveVideo.src"), /^blob:/);
+evaluate("liveClear(liveUi);");
+assert.equal(evaluate("liveUi.liveActive"), false);
+assert.equal(evaluate("liveUi.liveClip"), 0);
+assert.equal(evaluate("liveUi.liveVideo.style.display"), "none");
+assert.equal(evaluate("liveUi.video.style.display"), "block");
+// VHS save nodes autoplay their preview after a render. In a graph that has our player the
+// preview is paused instead, while a graph without our nodes is left alone.
+evaluate(`
+    var vhsPreview = {name: "videopreview", value: {paused: false},
+                      videoEl: {paused: false, pause(){ this.paused = true; }}};
+    var vhsNode = {type: "VHS_VideoCombine", widgets: [vhsPreview]};
+    app.graph = {_nodes: [{type: "MiniMaxH3LsClipPlayerLS"}, vhsNode]};
+    pauseVhsPreviews();
+`);
+assert.equal(evaluate("vhsPreview.value.paused"), true);
+assert.equal(evaluate("vhsPreview.videoEl.paused"), true);
+evaluate(`
+    var otherPreview = {name: "videopreview", value: {paused: false},
+                        videoEl: {paused: false, pause(){ this.paused = true; }}};
+    app.graph = {_nodes: [{type: "SomeOtherNode"},
+                          {type: "VHS_VideoCombine", widgets: [otherPreview]}]};
+    pauseVhsPreviews();
+`);
+assert.equal(evaluate("otherPreview.value.paused"), false);
+evaluate("delete app.graph;");
+console.log("Clip Player: clips come only from rendered files, the newest take record wins, a file without a record is played whole, seam windows and selection round-trip. Live render steps take over the player while sampling. VHS preview autoplay is paused in this workflow.");

@@ -205,6 +205,7 @@ function renderPlayer(node) {
     ui.playButton.title = ui.trim
         ? "Stitch the exact frame windows the finished cut keeps, so a join is judged on the frames that will really be adjacent."
         : "Play the rendered files end to end, seam anchors included.";
+    ui.stopButton.style.display = ui.liveActive ? "" : "none";
 
     const lines = [];
     if (selected.length) {
@@ -229,9 +230,60 @@ function renderPlayer(node) {
     ui.messageBox.style.display = ui.message ? "block" : "none";
 }
 
+function liveClear(ui, restoreMain = true) {
+    if (!ui?.liveVideo) return;
+    ui.liveVideo.pause();
+    ui.liveVideo.style.display = "none";
+    ui.liveVideo.removeAttribute("src");
+    ui.liveVideo.load();
+    if (ui.liveUrl) URL.revokeObjectURL(ui.liveUrl);
+    ui.liveUrl = "";
+    ui.liveActive = false;
+    ui.liveStep = "";
+    ui.liveClip = 0;
+    if (restoreMain && ui.video) ui.video.style.display = "block";
+}
+
+// The server sends each sampling step as a short MP4 on the take's own timeline
+// (`mvls.h3.live`). Play the newest one in place of the result player, keeping the play
+// position: the clip's length is the same at every step, only the picture improves.
+function showLiveFrame(ui, data) {
+    if (!ui?.liveVideo || typeof data?.image !== "string" || !data.image) return;
+    let bytes;
+    try {
+        const bin = atob(data.image);
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch (_) {
+        return;
+    }
+    const url = URL.createObjectURL(new Blob([bytes], { type: data.mime || "video/mp4" }));
+    const place = ui.liveActive ? (ui.liveVideo.currentTime || 0) : 0;
+    if (ui.liveUrl) URL.revokeObjectURL(ui.liveUrl);
+    ui.liveUrl = url;
+    ui.liveVideo.onloadedmetadata = () => {
+        try {
+            const limit = Math.max(0, (ui.liveVideo.duration || 0) - 0.05);
+            ui.liveVideo.currentTime = Math.min(place, limit);
+        } catch (_) { /* the browser refuses a seek on a still-loading clip */ }
+        void ui.liveVideo.play().catch(() => {});
+    };
+    ui.liveVideo.src = url;
+    ui.liveVideo.loop = true;
+    ui.video.pause();
+    ui.video.style.display = "none";
+    ui.liveVideo.style.display = "block";
+    ui.liveActive = true;
+    ui.liveClip = Number(data.clip) || ui.liveClip || 0;
+    ui.liveStep = `${data.step}/${data.total}`;
+    ui.message = `live render — step ${data.step}/${data.total}`
+        + (data.frames ? ` (${data.frames}f at ${data.fps || FPS} fps)` : "");
+}
+
 async function playSelected(node) {
     const ui = node?._h3PlayerUI;
     if (!ui || ui.busy) return;
+    if (ui.liveActive) liveClear(ui);
     const clips = [...ui.selection].filter((clip) => ui.byClip?.has(clip)).sort((left, right) => left - right);
     if (!clips.length) {
         ui.message = "Select a clip that has a rendered file.";
@@ -260,14 +312,111 @@ async function playSelected(node) {
         ui.parts = Array.isArray(data.parts) ? data.parts : [];
         ui.video.src = api.apiURL(`/mvls_ls/media?${new URLSearchParams({ path: data.path })}`);
         ui.video.currentTime = 0;
-        await ui.video.play();
-        ui.message = `Playing ${data.name} — ${ui.parts.length} part${ui.parts.length === 1 ? "" : "s"}, `
+        let playing = true;
+        try {
+            await ui.video.play();
+        } catch (_) {
+            // A render that finishes long after the click is not a user gesture, so the
+            // browser may refuse the sound. The take is loaded and visible; PLAY starts it.
+            playing = false;
+        }
+        ui.message = `${playing ? "Playing" : "Ready — press PLAY:"} ${data.name}`
+            + ` — ${ui.parts.length} part${ui.parts.length === 1 ? "" : "s"}, `
             + `${data.frames} frames (${(Number(data.frames) / FPS).toFixed(3)}s).`;
     } catch (error) {
         ui.message = `Preview failed: ${error?.message ?? error}`;
     } finally {
         ui.busy = false;
         renderPlayer(node);
+    }
+}
+
+async function finishLive(node) {
+    const ui = node?._h3PlayerUI;
+    if (!ui) return;
+    const hadLive = ui.liveActive;
+    if (hadLive) ui.liveVideo.pause();   // stop the loop at once; nothing more to sample
+    if (!hadLive && !ui.liveClip) return;
+    const clip = Number(ui.liveClip) || 0;
+    ui.message = "render finished — loading the take…";
+    renderPlayer(node);
+    await scanPlayer(node, true);
+    let entry = clip ? ui.byClip?.get(clip) : null;
+    if (!entry?.file) {
+        // The file listing can lag the save by a moment; ask once more before giving up.
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        await scanPlayer(node, true);
+        entry = clip ? ui.byClip?.get(clip) : null;
+    }
+    if (!entry?.file) {
+        let newest = null;
+        for (const item of ui.byClip?.values?.() ?? []) {
+            if (!item.file) continue;
+            const created = String(item.file.created ?? "");
+            if (!newest || created > newest.created) newest = { created, clip: item.clip };
+        }
+        entry = newest ? ui.byClip.get(newest.clip) : null;
+    }
+    if (!entry?.file) {
+        ui.message = "render finished — the take is not in this player's folder";
+        renderPlayer(node);
+        return;
+    }
+    ui.selection = new Set([entry.clip]);
+    ui.primary = entry.clip;
+    node.properties ??= {};
+    node.properties.h3_player_selection = selectionText(ui.selection);
+    ui.message = `render finished — loading clip ${entry.clip}…`;
+    renderPlayer(node);
+    // Same window as the live preview: the finished take replaces it, no ffmpeg step.
+    if (!loadTake(node, entry.clip)) {
+        ui.message = "render finished — the take has no playable path";
+        renderPlayer(node);
+    }
+}
+
+function loadTake(node, clip) {
+    const ui = node?._h3PlayerUI;
+    const entry = ui?.byClip?.get(Number(clip));
+    if (!entry?.file?.path) return false;
+    liveClear(ui);
+    ui.parts = [];
+    ui.video.src = api.apiURL(`/mvls_ls/media?${new URLSearchParams({ path: entry.file.path })}`);
+    ui.video.currentTime = 0;
+    const name = entry.file.name;
+    ui.message = `render finished — ${name}`;
+    renderPlayer(node);
+    ui.video.play().then(() => {
+        ui.message = `Playing ${name} — the finished take is in this window`;
+        renderPlayer(node);
+    }).catch(() => {
+        // Auto-play with sound is often refused without a click; the take is loaded.
+        ui.message = `Ready — press PLAY: ${name}`;
+        renderPlayer(node);
+    });
+    return true;
+}
+
+const VHS_PREVIEW_NODE = "VHS_VideoCombine";
+
+// The VHS save nodes autoplay their preview after every render and have no visible stop.
+// In this workflow that steals attention from the Clip Player, so keep those previews
+// paused; the native right-click "Resume preview" still plays one on demand.
+function pauseVhsPreviews() {
+    const nodes = app.graph?._nodes ?? [];
+    const ownsGraph = nodes.some((item) => item?.type === PLAYER_NODE_NAME
+        || item?.type === "MiniMaxH3SimpleDirectorLS");
+    if (!ownsGraph) return;
+    for (const node of nodes) {
+        if (node?.type !== VHS_PREVIEW_NODE) continue;
+        const preview = node.widgets?.find((item) => item.name === "videopreview");
+        if (!preview) continue;
+        if (!preview.value || typeof preview.value !== "object") preview.value = {};
+        if (preview.value.paused === true) continue;
+        preview.value.paused = true;
+        try {
+            preview.videoEl?.pause();
+        } catch (_) { /* the VHS widget may not have built its element yet */ }
     }
 }
 
@@ -302,6 +451,17 @@ function buildPlayerUI(node) {
     video.controls = true;
     video.preload = "auto";
     Object.assign(video.style, { width: "100%", background: "#000", borderRadius: "5px", minHeight: "220px" });
+    // The same window shows the live take while it samples: the server sends each step as
+    // a short MP4, so the picture improving is visible before the final decode exists.
+    const liveVideo = document.createElement("video");
+    liveVideo.controls = true;
+    liveVideo.muted = true;
+    liveVideo.loop = true;
+    liveVideo.playsInline = true;
+    liveVideo.preload = "auto";
+    Object.assign(liveVideo.style, {
+        width: "100%", background: "#000", borderRadius: "5px", minHeight: "220px", display: "none",
+    });
     const message = element("div", {
         display: "none",
         padding: "6px 7px",
@@ -331,10 +491,12 @@ function buildPlayerUI(node) {
     });
 
     const ui = {
-        root, status, video, messageBox: message, clipGrid, controls, info,
+        root, status, video, liveVideo, messageBox: message, clipGrid, controls, info,
         data: null, byClip: new Map(), parts: [], message: "",
         scanKey: "", scannedAt: 0, scanError: "",
         selection: new Set(), primary: 0, multiMode: false, trim: true, busy: false,
+        liveUrl: "", liveActive: false, liveStep: "", liveClip: 0,
+        livePromptId: "", finishedPromptId: "", liveClosedAt: 0,
     };
     node._h3PlayerUI = ui;
 
@@ -342,6 +504,18 @@ function buildPlayerUI(node) {
         ui.multiMode = !ui.multiMode;
         renderPlayer(node);
     });
+    ui.stopButton = button("■ STOP RENDER", () => {
+        ui.message = "stopping after the current step…";
+        renderPlayer(node);
+        Promise.resolve(api.interrupt?.()).catch((error) => {
+            ui.message = `could not stop: ${error?.message ?? error}`;
+            renderPlayer(node);
+        });
+    });
+    ui.stopButton.title = "Interrupt the running sampler after its current step. Clips already queued behind it"
+        + " still run; queue one clip when you want to abandon the whole batch.";
+    ui.stopButton.style.background = "#5a2020";
+    ui.stopButton.style.display = "none";
     ui.playButton = button("▶ PLAY", () => playSelected(node));
     ui.playButton.style.fontWeight = "700";
     ui.playButton.style.background = "#315f42";
@@ -366,12 +540,13 @@ function buildPlayerUI(node) {
             ui.trim = value;
             renderPlayer(node);
         }),
-        checkbox("loop", false, (value) => { video.loop = value; }),
+        checkbox("loop", false, (value) => { video.loop = value; liveVideo.loop = value; }),
         rescanButton,
+        ui.stopButton,
         ui.playButton,
     );
 
-    root.append(status, video, message, controls, clipGrid, info);
+    root.append(status, video, liveVideo, message, controls, clipGrid, info);
     node.addDOMWidget("clip_player", "h3-clip-player-ls", root, {
         serialize: false,
         hideOnZoom: false,
@@ -393,6 +568,7 @@ function bindPlayer(node) {
     node.onRemoved = function (...args) {
         players.delete(this);
         this._h3PlayerUI?.video?.pause();
+        liveClear(this._h3PlayerUI, false);
         return originalRemoved?.apply(this, args);
     };
     for (const item of node.widgets ?? []) {
@@ -416,8 +592,75 @@ app.registerExtension({
         for (const node of app.graph?._nodes ?? []) {
             if (isPlayer(node)) bindPlayer(node);
         }
+        // VHS builds its preview widget in its own onNodeCreated; let it finish first.
+        setTimeout(pauseVhsPreviews, 0);
+        setTimeout(pauseVhsPreviews, 600);
     },
     async setup() {
+        api.addEventListener?.("execution_start", () => setTimeout(pauseVhsPreviews, 100));
+        api.addEventListener?.("mvls.h3.live", (event) => {
+            const data = event?.detail;
+            if (!data?.image) return;
+            const promptId = String(data.prompt_id || "");
+            for (const node of players) {
+                const ui = node?._h3PlayerUI;
+                if (!ui?.liveVideo) continue;
+                // A worker can finish encoding a step after the run ended: never let that late
+                // frame overwrite the take `finishLive` just loaded for the same prompt.
+                if (promptId && ui.finishedPromptId === promptId) continue;
+                if (promptId && ui.livePromptId && ui.livePromptId !== promptId
+                    && Number(data.step) !== 1) continue;
+                if (!promptId && Number(data.step) !== 1 && ui.liveClosedAt
+                    && Date.now() - ui.liveClosedAt < 3000) continue;
+                // A new sampling pass opens at step 1: start the clip over, not mid-noise.
+                if (Number(data.step) === 1) {
+                    if (promptId !== ui.livePromptId) liveClear(ui, false);
+                    ui.finishedPromptId = "";
+                    ui.liveClosedAt = 0;
+                }
+                if (promptId) ui.livePromptId = promptId;
+                showLiveFrame(ui, data);
+                renderPlayer(node);
+            }
+        });
+        api.addEventListener?.("execution_success", (event) => {
+            setTimeout(pauseVhsPreviews, 300);
+            const promptId = String(event?.detail?.prompt_id || "");
+            for (const node of players) {
+                const ui = node?._h3PlayerUI;
+                if (!ui || (!ui.liveActive && !ui.liveClip)) continue;
+                ui.finishedPromptId = promptId || ui.livePromptId;
+                ui.liveClosedAt = Date.now();
+                // Stop the live loop at once; the finished take replaces it in this window.
+                void finishLive(node);
+            }
+        });
+        api.addEventListener?.("execution_error", (event) => {
+            setTimeout(pauseVhsPreviews, 300);
+            const promptId = String(event?.detail?.prompt_id || "");
+            for (const node of players) {
+                const ui = node?._h3PlayerUI;
+                if (!ui?.liveActive) continue;
+                ui.finishedPromptId = promptId || ui.livePromptId;
+                ui.liveClosedAt = Date.now();
+                ui.liveVideo.pause();
+                ui.message = "render failed";
+                renderPlayer(node);
+            }
+        });
+        api.addEventListener?.("execution_interrupted", (event) => {
+            setTimeout(pauseVhsPreviews, 300);
+            const promptId = String(event?.detail?.prompt_id || "");
+            for (const node of players) {
+                const ui = node?._h3PlayerUI;
+                if (!ui?.liveActive) continue;
+                ui.finishedPromptId = promptId || ui.livePromptId;
+                ui.liveClosedAt = Date.now();
+                ui.liveVideo.pause();
+                ui.message = "render interrupted — nothing was saved";
+                renderPlayer(node);
+            }
+        });
         setInterval(() => {
             if (app.canvas?.isDragging) return;
             for (const node of players) void scanPlayer(node);

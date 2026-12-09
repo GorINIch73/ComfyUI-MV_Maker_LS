@@ -2,7 +2,7 @@
   "id": "93ae481e-85e6-4c89-8053-74ae63e656cb",
   "revision": 0,
   "last_node_id": 6036,
-  "last_link_id": 1802,
+  "last_link_id": 1803,
   "nodes": [
     {
       "id": 4,
@@ -731,7 +731,7 @@
           "widget": {
             "name": "target_root"
           },
-          "link": null
+          "link": 1803
         }
       ],
       "outputs": [
@@ -1764,6 +1764,48 @@
           "type": "STRING",
           "links": [
             1522
+          ]
+        },
+        {
+          "name": "context_frames",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "tail_frames",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "advance_frames",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "block_id",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "clip_status",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "name": "coverage_frames",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "clip_plan",
+          "type": "H3_STUDIO_PLAN_LS",
+          "links": null
+        },
+        {
+          "name": "target_root",
+          "type": "STRING",
+          "links": [
+            1803
           ]
         }
       ],
@@ -2950,6 +2992,14 @@
       110,
       0,
       "H3_STUDIO_THEME_LS"
+    ],
+    [
+      1803,
+      4070,
+      16,
+      4080,
+      3,
+      "STRING"
     ]
   ],
   "groups": [

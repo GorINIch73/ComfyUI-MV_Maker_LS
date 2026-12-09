@@ -72,12 +72,10 @@ evaluate("chain._h3DirectorUI.seam={clips:{1:{clip_status:{status:'ready',take:1
 assert.equal(evaluate("JSON.stringify(chain._h3DirectorUI.timeline.map(s=>[s.frames,s.context,s.tail,s.advance,s.outStartFrame,s.block]))"),
     JSON.stringify([[226, 0, 34, 192, 0, 1], [226, 5, 0, 221, 192, 1]]));
 assert.match(evaluate("chain._h3DirectorUI.status.textContent"), /in 1 block; the cut is 413f/);
-// The status line names why a board number is not what renders: the pin cost clip 1 frames,
-// and clip 2's auto anchor gave frames back rather than eat into its own interval.
+// The one-line status stays compact; the per-clip reasons live in CLIP TIMING STATUS.
 assert.match(evaluate("chain._h3DirectorUI.status.textContent"),
-    /clip 1: 8\.000s in the cut of the 9\.400s asked \(one 226f run cannot carry both\)/);
-assert.match(evaluate("chain._h3DirectorUI.status.textContent"),
-    /clip 2: keeps its 9\.208s and gives 34f of anchors back \(head 5, tail 0\)/);
+    /[0-9]+ clip notes in CLIP TIMING STATUS/);
+assert.doesNotMatch(evaluate("chain._h3DirectorUI.status.textContent"), /in the cut of the/);
 assert.equal(evaluate("JSON.stringify(Object.entries(parseBoard(chain).clips).map(([key,c])=>[key,c.link,c.next]))"),
     JSON.stringify([["1", "auto", "on"], ["2", "chain", "auto"]]));
 // Auto is the default on both sides: nothing has to be set for a board to chain whatever
@@ -117,10 +115,10 @@ evaluate("auto._h3DirectorUI.seam={fit:{'1':8,'2':8.875,'3':5.166667},clips:{"
     + "refreshDirector(auto,true);");
 assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance,s.outStartFrame,s.block]))"),
     JSON.stringify([[0, 0, 192, 0, 1], [5, 0, 213, 192, 1], [0, 0, 124, 405, 2]]));
+// Same split for the settled reply: the status points at CLIP TIMING STATUS, where the
+// measured take and the pinned gap are named.
 assert.match(evaluate("auto._h3DirectorUI.status.textContent"),
-    /clip 1: its take measures 192f, not the 226f the board would generate/);
-assert.match(evaluate("auto._h3DirectorUI.status.textContent"),
-    /clip 2: the rendered clip 3 holds .* so this one fills exactly 213f \(-8f off its field\)/);
+    /[0-9]+ clip notes in CLIP TIMING STATUS/);
 assert.match(evaluate("seamSummary(2, auto._h3DirectorUI.timeline[1], auto._h3DirectorUI.seam)"),
     /clip 3's take pins it to 213f \(-8f off the field\)/);
 // The status reply arrives on its own, after the board was already drawn: it has to re-plan
@@ -304,4 +302,40 @@ evaluate("panel.children[2].children[1].fire('click');");
 assert.equal(evaluate("JSON.stringify(attachmentKey(parseBoard(fileNode)))"), "[]");
 assert.equal(evaluate("clipFileLink(parseBoard(fileNode).clips['2'], fileNode._h3DirectorUI.files, 2).name"),
     "clip_0002_take_0002_00001-audio.mp4");
-console.log("Simple Director: explicit durations persist, edits shift later intervals, new clips get individual values, prompts survive, 10-second memory limit is respected. Chain lane: the clip's own interval is the claim on the run and the anchors give frames back, a settled reply carries the measured take length and pins an unrendered clip into the gap its finished successor leaves, FIT writes those lengths back, degrade with no take, 17-cycle tail snap, queue order and mutual-pin cycle. Clip files: automatic newest-take name, pinned file, unlinked clip, and the panel select plus UNLINK/RELINK write the board fields.");
+// The duration spinner walks delivered lengths: one frame on an exact cut, the next H3
+// grid value otherwise, so clicking up/down does not get snapped back.
+evaluate(`
+    var song6 = {widgets:[{name:'audio',value:'song6.mp3'}]};
+    var graph6 = {links:{6:{origin_id:6}},getNodeById:id=>song6,setDirtyCanvas(){}};
+    var stepNode = {type:'MiniMaxH3SimpleDirectorLS',graph:graph6,inputs:[{name:'master_audio',link:6}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:1,take:1},clips:{
+            1:{seconds:6.2,link:'cut',next:'off'},2:{seconds:6.2,link:'cut',next:'off'}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:1},
+        {name:'project_name',value:'Proj'},{name:'seam_lane',value:'chain'}],
+        _h3DirectorUI:{selected:new Set([1]),status:{},settingsKey:''}};
+    renderDirector=()=>{};
+    durationCache.set('song6.mp3',11.5);
+    refreshDirector(stepNode,true);
+`);
+assert.equal(evaluate("stepNode._h3DirectorUI.timeline[0].advance"), 149);
+assert.equal(evaluate("stepClipDuration(stepNode,1,1)"), true);
+assert.equal(evaluate("parseBoard(stepNode).clips['1'].seconds"), 150 / 24);
+assert.equal(evaluate("stepNode._h3DirectorUI.timeline[0].advance"), 150);
+assert.equal(evaluate("stepClipDuration(stepNode,1,-1)"), true);
+assert.equal(evaluate("parseBoard(stepNode).clips['1'].seconds"), 6.208333);
+evaluate(`
+    var song7 = {widgets:[{name:'audio',value:'song7.mp3'}]};
+    var graph7 = {links:{7:{origin_id:7}},getNodeById:id=>song7,setDirtyCanvas(){}};
+    var gridNode = {type:'MiniMaxH3SimpleDirectorLS',graph:graph7,inputs:[{name:'master_audio',link:7}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:1,take:1},clips:{
+            1:{seconds:6.2,link:'cut',next:'auto'},2:{seconds:6.2,link:'auto',next:'off'}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:1},
+        {name:'project_name',value:'Proj'},{name:'seam_lane',value:'chain'}],
+        _h3DirectorUI:{selected:new Set([1]),status:{},settingsKey:''}};
+    durationCache.set('song7.mp3',11.5);
+    refreshDirector(gridNode,true);
+`);
+assert.equal(evaluate("gridNode._h3DirectorUI.timeline[0].advance"), 141);
+assert.equal(evaluate("stepClipDuration(gridNode,1,1)"), true);
+assert.equal(evaluate("parseBoard(gridNode).clips['1'].seconds"), 6.583333);
+console.log("Simple Director: explicit durations persist, edits shift later intervals, new clips get individual values, prompts survive, 10-second memory limit is respected. Chain lane: the clip's own interval is the claim on the run and the anchors give frames back, a settled reply carries the measured take length and pins an unrendered clip into the gap its finished successor leaves, FIT writes those lengths back, degrade with no take, 17-cycle tail snap, queue order and mutual-pin cycle, and the duration spinner walks delivered lengths (one frame on an exact cut, the next H3 value otherwise). Clip files: automatic newest-take name, pinned file, unlinked clip, and the panel select plus UNLINK/RELINK write the board fields.");

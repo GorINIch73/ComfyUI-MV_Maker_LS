@@ -86,6 +86,13 @@ function h3FrameLength(seconds, simple = false) {
     return simple ? Math.min(frames, MAX_GENERATION_FRAMES) : frames;
 }
 
+function h3FrameLengthCeil(seconds) {
+    // Smallest legal H3 run that still covers the request: the exact-cut preview trims the
+    // extra frames back out, so the run never falls short of the typed length.
+    const target = Math.max(5, Number(seconds) * FPS);
+    return 5 + Math.max(0, Math.ceil((target - 5) / 17 - 1e-9)) * 17;
+}
+
 // Anchor rules are the same ones core.block_plan applies, so the board preview and
 // the node agree on every number the queue will use.
 const CONTEXT_RUNS = [5, 22, 39, 56, 73, 90, 107, 124, 141, 158, 175, 192, 209, 226];
@@ -174,6 +181,10 @@ function settledAnchors(ui) {
             // a rendered clip holds its place, so the one in front of it fills exactly what
             // lies between them and nothing behind it has to be re-rendered.
             clamped: Math.trunc(Number(step.clamped) || 0),
+            // A frame-exact cut: the run covers the request and its tail is trimmed, so the
+            // successor cannot copy a head anchor from it.
+            exact: step.exact === true,
+            dropTail: Math.trunc(Number(step.drop_tail) || 0),
         });
     }
     return anchors;
@@ -227,6 +238,13 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
         let link = seamMode(entry.link, LINK_MODES, DEFAULT_LINK);
         let nextMode = seamMode(entry.next, NEXT_MODES, DEFAULT_NEXT);
         if (!chain) { link = "cut"; nextMode = "off"; }
+        // Exact cut, mirroring core.block_plan: an explicit hard cut on the right and a
+        // successor that does not take a head anchor from this latent. The run is sized to
+        // cover the request and the Seam Trim node drops the extra tail frames.
+        const nextEntry = board?.clips?.[String(index + 1)];
+        const nextLink = nextEntry && typeof nextEntry === "object"
+            ? seamMode(nextEntry.link, LINK_MODES, DEFAULT_LINK) : "cut";
+        const exact = chain && nextMode === "off" && nextLink === "cut";
         let contextWanted = 0;
         let tailWanted = 0;
         let error = "";
@@ -234,7 +252,13 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
         // top of it and trimmed back out, so the anchors size the run, the run does not size
         // the clip. Same order as core.block_plan.
         if (link !== "cut" && index > 1) {
-            if (ready.has(index - 1)) {
+            const previous = segments[segments.length - 1];
+            if (previous && previous.exact && previous.measured > 0) {
+                // A predecessor cut past its latent end has no rows to copy; hard cut.
+                if (link === "chain") {
+                    error = `clip ${index - 1} ends on a frame-exact cut; set this clip to cut`;
+                }
+            } else if (ready.has(index - 1)) {
                 contextWanted = Math.max(0, Math.trunc(Number(entry.context ?? DEFAULT_HEAD_FRAMES) || 0));
             } else if (link === "chain") {
                 error = `clip ${index - 1} has no ready take`;
@@ -249,7 +273,9 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
                 error = `clip ${index + 1} has no ready take to pin`;
             }
         }
-        const uncapped = h3FrameLength(requestedSeconds + (contextWanted + tailWanted) / FPS);
+        const uncapped = exact
+            ? h3FrameLengthCeil(requestedSeconds + (contextWanted + tailWanted) / FPS)
+            : h3FrameLength(requestedSeconds + (contextWanted + tailWanted) / FPS);
         let frames = Math.min(uncapped, MAX_GENERATION_FRAMES);
         // Anchors are wants: what the run cannot carry comes off the tail first, then the
         // head, so a clip always keeps its last H3 period.
@@ -269,7 +295,7 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
             ? nearestCycle(wantedFrames)
             : Math.min(h3FrameLength(requestedSeconds), MAX_GENERATION_FRAMES);
         let anchorTrim = 0;
-        if (frames - context - tail < own) {
+        if (!exact && frames - context - tail < own) {
             const room = frames - own;
             if (room >= (context ? MIN_ANCHOR_FRAMES : 0)) {
                 const shorterHead = contextWanted ? snapRun(contextWanted, room) : 0;
@@ -283,7 +309,10 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
                 }
             }
         }
-        let advance = frames - context - tail;
+        let advance = exact
+            ? Math.min(wantedFrames, frames - context - tail)
+            : frames - context - tail;
+        let exactCut = exact;
         let measured = 0;
         let clamped = 0;
         const settled = anchors.get(index);
@@ -299,7 +328,10 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
             anchorTrim = settled.anchorTrim;
             clamped = settled.clamped;
             if (settled.advance > 0) advance = settled.advance;
+            if (settled.exact !== undefined) exactCut = Boolean(settled.exact);
         }
+        // Frames the take keeps past its cut: the Seam Trim node drops them from the tail.
+        const dropTail = Math.max(0, frames - context - tail - advance);
         if (context === 0 && index > 1) block += 1;
         const startFrame = outStart - context;
         const start = startFrame / FPS;
@@ -318,6 +350,8 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
             anchorTrim,
             measured,
             clamped,
+            exact: exactCut,
+            dropTail,
             link,
             next: nextMode,
             context,
@@ -361,6 +395,9 @@ function seamSummary(primary, segment, seam) {
     if (segment.clamped) {
         parts.push(`clip ${primary + 1}'s take pins it to ${segment.advance}f `
             + `(${segment.clamped > 0 ? "+" : ""}${segment.clamped}f off the field)`);
+    }
+    if (segment.dropTail) {
+        parts.push(`frame-exact cut: trims ${segment.dropTail}f from the generated tail`);
     }
     if (segment.error) parts.push(segment.error);
     if (seam?.error) parts.push(seam.error);
@@ -1122,6 +1159,71 @@ function fitDurations(node, indexes = null, fromServer = true) {
     return { fitted: targets.length, changed };
 }
 
+// One click of the duration field's spinner should land on the next length the cut can
+// actually deliver, not add 0.01 s that the fit then throws away. Exact cuts step by one
+// frame; grid clips step to the next/previous delivered advance.
+function stepClipDuration(node, index, direction) {
+    const ui = node?._h3DirectorUI;
+    if (!ui?.duration || !direction) return false;
+    const clipSeconds = numericSetting(node, "clip_seconds", 7);
+    const maxSeconds = isSimpleDirector(node) ? 10 : 60;
+    const probeAt = (seconds) => {
+        const probe = parseBoard(node);
+        ensureClip(probe, index).seconds = Math.max(0.25, Math.min(maxSeconds, seconds));
+        const plan = timelinePlan(ui.duration, clipSeconds, probe, isSimpleDirector(node),
+            seamReady(ui), chainLane(node), new Map());
+        return plan[index - 1] ?? null;
+    };
+    const savedBoard = parseBoard(node);
+    const savedSeconds = Number(ensureClip(savedBoard, index).seconds) || clipSeconds;
+    const current = ui.timeline?.[index - 1] ?? probeAt(savedSeconds);
+    if (!current) return false;
+    const delivered = Math.max(0, Math.trunc(current.advance));
+    const startSeconds = delivered / FPS;
+    let target = null;
+    if (current.exact && delivered > 0) {
+        const frames = delivered + direction;
+        if (frames > 0 && frames <= MAX_GENERATION_FRAMES) {
+            const probe = probeAt(frames / FPS);
+            if (probe && probe.advance === frames
+                && Math.sign(probe.advance - delivered) === direction) {
+                target = frames / FPS;
+            }
+        }
+    }
+    if (target === null) {
+        // Walk the request by frames until the delivered interval moves; the step is
+        // whatever the H3 grid/anchor sizing makes it (often 17 frames).
+        for (let step = 1; step <= MAX_GENERATION_FRAMES; step++) {
+            const seconds = startSeconds + direction * step / FPS;
+            if (seconds < 0.25 || seconds > maxSeconds) break;
+            const probe = probeAt(seconds);
+            if (!probe) continue;
+            if (direction > 0 ? probe.advance > delivered : probe.advance < delivered) {
+                target = probe.advance / FPS;
+                const back = probeAt(target);
+                if (!back || (direction > 0 ? back.advance <= delivered : back.advance >= delivered)) {
+                    target = seconds;
+                }
+                break;
+            }
+        }
+    }
+    if (target === null) return false;
+    const board = parseBoard(node);
+    ensureClip(board, index).seconds =
+        Math.max(0.25, Math.min(maxSeconds, Math.round(target * 1e6) / 1e6));
+    saveBoard(node, board);
+    fitDurations(node, [index], false);
+    refreshDirector(node, true);
+    setTimeout(() => {
+        const input = node._h3DirectorUI?.secondsInput;
+        input?.focus?.();
+        input?.select?.();
+    }, 0);
+    return true;
+}
+
 // A board saved before auto was the default carries an explicit cut / off on every clip;
 // this re-opens all of them in one action instead of one click per clip.
 function setAllSeamsAuto(node) {
@@ -1695,12 +1797,35 @@ function renderDirector(node, force = false) {
     secondsInput.type = "number";
     secondsInput.min = "0.25";
     secondsInput.max = isSimpleDirector(node) ? "10" : "60";
-    secondsInput.step = "0.01";
+    // One frame per arrow/spinner click; the handler below turns that into the next/previous
+    // value the cut can really deliver, so clicking up/down walks the usable lengths.
+    secondsInput.step = String(1 / FPS);
     secondsInput.value = String(requestedClipSeconds(board, primary, clipSeconds));
+    node._h3DirectorUI.secondsInput = secondsInput;
+    node._h3DirectorUI.secondsLast = Number(secondsInput.value);
     secondsInput.title = "Duration for this clip. The field rewrites itself to the exact length the cut delivers: the"
-        + " nearest legal H3 run, the anchors the run can carry, and the measured length once a take exists.";
+        + " nearest legal H3 run, the anchors the run can carry, and the measured length once a take exists."
+        + " Up/down walk the delivered lengths. For a frame-exact length, set this clip's Pin the next clip to off"
+        + " and the next clip's Seam before to cut: the run then covers the request and its tail is trimmed"
+        + " (1/24 s steps).";
+    secondsInput.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        event.preventDefault();
+        stepClipDuration(node, primary, event.key === "ArrowUp" ? 1 : -1);
+    });
     secondsInput.addEventListener("change", () => {
-        entry.seconds = Math.max(0.25, Math.min(isSimpleDirector(node) ? 10 : 60, Number(secondsInput.value) || clipSeconds));
+        // A spinner click (or wheel) moves the field by exactly one step from the value it
+        // showed; treat that as "next/previous deliverable", not as a new manual request.
+        const previous = Number(node._h3DirectorUI.secondsLast);
+        const raw = Number(secondsInput.value);
+        if (Number.isFinite(previous) && Number.isFinite(raw)
+            && Math.abs(Math.abs(raw - previous) - 1 / FPS) <= 1e-4) {
+            if (!stepClipDuration(node, primary, raw > previous ? 1 : -1)) {
+                secondsInput.value = String(previous);
+            }
+            return;
+        }
+        entry.seconds = Math.max(0.25, Math.min(isSimpleDirector(node) ? 10 : 60, raw || clipSeconds));
         saveBoard(node, board);
         // Straight back into the same field: what the board holds is then the number that
         // renders, so typing by ear lands on the exact frame instead of drifting down the
@@ -1818,38 +1943,21 @@ function refreshDirector(node, force = false, fetchStatus = true) {
                 .filter(([, clip]) => clip?.clip_status?.status === "detached")
                 .map(([clip]) => Number(clip))
                 .sort((left, right) => left - right);
-            // Four ways a number on the board can differ from what renders, each named: the
-            // run is too small for the request and its anchors, the anchors had to give frames
-            // back, a finished file is a different length than this pass guessed, or a finished
-            // neighbour already holds the place after this clip and the gap decides its length.
-            const short = ui.timeline
-                .filter((segment) => segment.shortBy > 0)
-                .map((segment) => `clip ${segment.index}: ${(segment.cutSeconds).toFixed(3)}s in the cut of the`
-                                  + ` ${segment.requestedSeconds.toFixed(3)}s asked`
-                                  + ` (${segment.cappedBy > 0 ? "one 226f run cannot carry both" : "H3 grid rounding"})`);
-            const trimmed = ui.timeline
-                .filter((segment) => segment.anchorTrim > 0)
-                .map((segment) => `clip ${segment.index}: keeps its ${(segment.cutSeconds).toFixed(3)}s and gives`
-                                  + ` ${segment.anchorTrim}f of anchors back (head ${segment.context}, tail ${segment.tail})`);
-            const measured = ui.timeline
-                .filter((segment) => segment.measured > 0
-                                     && segment.measured !== segment.frames - segment.context - segment.tail)
-                .map((segment) => `clip ${segment.index}: its take measures ${segment.measured}f, not the`
-                                  + ` ${segment.frames - segment.context - segment.tail}f the board would generate, so the`
-                                  + ` clips after it sit on the real frames`);
-            const pinned = ui.timeline
-                .filter((segment) => segment.clamped)
-                .map((segment) => `clip ${segment.index}: the rendered clip ${segment.index + 1} holds`
-                                  + ` ${formatTimePrecise(segment.outStart)}, so this one fills exactly`
-                                  + ` ${segment.advance}f (${segment.clamped > 0 ? "+" : ""}${segment.clamped}f off its field)`);
+            // Per-clip reasons a board number is not exactly what renders (grid rounding,
+            // anchors giving frames back, measured takes, exact cuts, pinned gaps) live in
+            // CLIP TIMING STATUS; the one-line status only points at them.
+            const noted = ui.timeline.filter((segment) => segment.shortBy > 0
+                || segment.anchorTrim > 0
+                || (segment.measured > 0 && !segment.exact
+                    && segment.measured !== segment.frames - segment.context - segment.tail)
+                || (segment.exact && segment.dropTail > 0)
+                || segment.clamped);
             ui.status.textContent = `${filename} — ${formatTime(duration)} — ${ui.clipCount} clips in ${blocks} block${blocks === 1 ? "" : "s"}; the cut is ${coverage}f (${(coverage / FPS).toFixed(3)}s)`
                 + (stale.length ? `; take to re-render: ${stale.join(", ")}` : "")
                 + (detached.length ? `; unlinked (no file): ${detached.join(", ")}` : "")
                 + (broken.length ? `; ${broken.join("; ")}` : "")
-                + (short.length ? `; ${short.join("; ")}` : "")
-                + (trimmed.length ? `; ${trimmed.join("; ")}` : "")
-                + (measured.length ? `; ${measured.join("; ")}` : "")
-                + (pinned.length ? `; ${pinned.join("; ")}` : "");
+                + (noted.length ? `; ${noted.length} clip note${noted.length === 1 ? "" : "s"}`
+                    + " in CLIP TIMING STATUS" : "");
             if (allowFetch) void fetchSeamStatus(node, settingsKey);
         } else if (isSimpleDirector(node)) {
             ui.status.textContent = `${filename} — ${formatTime(duration)} — ${ui.clipCount} clips; edit each clip's duration below (H3 frame aligned, up to 10 actual seconds).`;

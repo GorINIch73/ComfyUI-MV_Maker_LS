@@ -19,7 +19,7 @@ import folder_paths
 
 from . import seams
 from .core import (MAX_THEME_BANKS, MAX_THEME_REFS, CONTEXT_RUNS, DEFAULT_HEAD_FRAMES,
-                   DEFAULT_TAIL_FRAMES, block_plan, resolve_director_board)
+                   DEFAULT_TAIL_FRAMES, block_plan, plan_notes, resolve_director_board)
 
 
 CATEGORY = "conditioning/minimax/MV Maker LS"
@@ -77,11 +77,14 @@ def plan_and_statuses(board_data: str, duration: float, project_name: str, targe
     # And where each take says it sits: a rendered clip holds both its length and its offset,
     # so an unrendered clip in front of it is planned to fill exactly the gap between them.
     starts = seams.recorded_placements(records, ready, pins, links)
+    # A take whose recorded advance is shorter than its own generated run was saved with an
+    # exact cut; its latent ends past the cut, so a successor cannot copy a head anchor.
+    exact_takes = seams.exact_takes(records, ready, pins=pins, links=links)
 
     def plan_pass(dropped: set[int], speculative: bool) -> dict:
         return block_plan(board_data, duration, allow_chain=seam_lane == "chain",
                           ready=ready, no_tail=dropped, stop_at_board_end=speculative,
-                          measured=measured, starts=starts)[1]
+                          measured=measured, starts=starts, exact_takes=exact_takes)[1]
 
     dropped: set[int] = set()
     while True:
@@ -174,11 +177,11 @@ class MiniMaxH3SimpleDirectorLS:
         }}
 
     RETURN_TYPES = ("INT", "FLOAT", "INT", "STRING", "INT", "INT", "STRING", "H3_STUDIO_THEME_LS",
-                    "STRING", "INT", "INT", "INT", "INT", "STRING", "INT", PLAN_TYPE)
+                    "STRING", "INT", "INT", "INT", "INT", "STRING", "INT", PLAN_TYPE, "STRING")
     RETURN_NAMES = ("selected_clip", "clip_start_seconds", "generation_frames", "clip_prompt",
                     "seed", "take_number", "project_name", "reference_bank", "timeline_summary",
                     "context_frames", "tail_frames", "advance_frames", "block_id",
-                    "clip_status", "coverage_frames", "clip_plan")
+                    "clip_status", "coverage_frames", "clip_plan", "target_root")
     FUNCTION = "direct"
     CATEGORY = CATEGORY
 
@@ -189,6 +192,18 @@ class MiniMaxH3SimpleDirectorLS:
         plan, statuses, _ = plan_and_statuses(board_data, duration, project_name, target_root,
                                               seam_lane, canvas_width, canvas_height)
         selected = max(1, min(int(selected_clip), len(plan)))
+        # The live preview decodes the sampler's latent; tell it which frames the finished
+        # take will keep so the clip shown while sampling has the final take's length.
+        try:
+            try:
+                from .live_preview import note_trim
+            except ImportError:
+                from live_preview import note_trim
+            step = plan[selected]
+            note_trim(step["context"], step["tail"], clip=selected,
+                      drop_tail=step.get("drop_tail", 0))
+        except Exception:
+            pass
         return duration, plan, statuses, selected, resolve_director_board(board_data, selected)
 
     def check_lazy_status(self, master_audio, selected_clip, project_name, board_data,
@@ -228,12 +243,16 @@ class MiniMaxH3SimpleDirectorLS:
                    f"bank {slot} ({bank.get('name', slot)}), "
                    f"take {assignment['take']}, status {status['status']}, "
                    f"file {Path(status.get('mp4') or 'none').name}")
+        notes = plan_notes(plan)
+        if notes:
+            summary += "\n" + "\n".join(notes)
         return (selected, start, step["frames"], assignment["prompt"], assignment["seed"],
                 assignment["take"], str(project_name), bank, summary,
                 step["context"], step["tail"], step["advance"], step["block"],
                 status["status"], coverage,
                 _clip_plan(plan, statuses, selected, assignment, project_name, target_root,
-                           canvas_width, canvas_height))
+                           canvas_width, canvas_height),
+                str(target_root))
 
 
 class MiniMaxH3SimpleReferenceBankLS:
@@ -499,8 +518,9 @@ class MiniMaxH3LsSeamTrim:
     def trim(self, clip_plan, images, audio=None):
         step = clip_plan["step"]
         rate = int((audio or {}).get("sample_rate", 0))
+        drop_tail = max(0, int(step.get("drop_tail", 0) or 0))
         window = seams.trim_window(int(images.shape[0]), step["context"], step["tail"],
-                                   rate or 1, clip_plan["fps"])
+                                   rate or 1, clip_plan["fps"], drop_tail=drop_tail)
         kept = images[window["frame_start"]:window["frame_end"]]
         trimmed = None
         if audio is not None and rate:
@@ -508,7 +528,8 @@ class MiniMaxH3LsSeamTrim:
                        "sample_rate": rate}
         return (kept, trimmed, window["frames"],
                 f"kept {window['frames']} of {images.shape[0]} frames "
-                f"(dropped {step['context']} head, {step['tail']} tail)")
+                f"(dropped {step['context']} head, {step['tail']} tail"
+                + (f", {drop_tail} exact-cut" if drop_tail else "") + ")")
 
 
 class MiniMaxH3LsAssembly:
