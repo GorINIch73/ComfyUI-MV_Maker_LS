@@ -67,9 +67,17 @@ assert.equal(evaluate("chain._h3DirectorUI.clipCount"), 2);
 assert.match(evaluate("chain._h3DirectorUI.timeline[1].error"), /clip 1 has no ready take/);
 assert.equal(evaluate("chain._h3DirectorUI.timeline[1].context"), 0);
 evaluate("chain._h3DirectorUI.seam={clips:{1:{clip_status:{status:'ready',take:1}},2:{clip_status:{status:'ready',take:1}}}};refreshDirector(chain,true);");
+// The explicit `next: on` pin costs clip 1 the frames the run cannot carry on top of its own
+// 9.4 s interval; clip 2 keeps its interval and copies only the smallest legal head anchor.
 assert.equal(evaluate("JSON.stringify(chain._h3DirectorUI.timeline.map(s=>[s.frames,s.context,s.tail,s.advance,s.outStartFrame,s.block]))"),
-    JSON.stringify([[226, 0, 34, 192, 0, 1], [226, 39, 0, 187, 192, 1]]));
-assert.match(evaluate("chain._h3DirectorUI.status.textContent"), /in 1 block; the cut is 379f/);
+    JSON.stringify([[226, 0, 34, 192, 0, 1], [226, 5, 0, 221, 192, 1]]));
+assert.match(evaluate("chain._h3DirectorUI.status.textContent"), /in 1 block; the cut is 413f/);
+// The status line names why a board number is not what renders: the pin cost clip 1 frames,
+// and clip 2's auto anchor gave frames back rather than eat into its own interval.
+assert.match(evaluate("chain._h3DirectorUI.status.textContent"),
+    /clip 1: 8\.000s in the cut of the 9\.400s asked \(one 226f run cannot carry both\)/);
+assert.match(evaluate("chain._h3DirectorUI.status.textContent"),
+    /clip 2: keeps its 9\.208s and gives 34f of anchors back \(head 5, tail 0\)/);
 assert.equal(evaluate("JSON.stringify(Object.entries(parseBoard(chain).clips).map(([key,c])=>[key,c.link,c.next]))"),
     JSON.stringify([["1", "auto", "on"], ["2", "chain", "auto"]]));
 // Auto is the default on both sides: nothing has to be set for a board to chain whatever
@@ -92,26 +100,42 @@ assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.cont
 assert.equal(evaluate("auto._h3DirectorUI.timeline.map(s=>s.error).join('')"), "");
 evaluate("auto._h3DirectorUI.seam={clips:{1:{clip_status:{status:'ready',take:1}},2:{clip_status:{status:'ready',take:1}},3:{clip_status:{status:'ready',take:1}}}};refreshDirector(auto,true);");
 assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance,s.block]))"),
-    JSON.stringify([[0, 34, 192, 1], [39, 34, 153, 1], [39, 0, 187, 1]]));
+    JSON.stringify([[0, 0, 226, 1], [5, 0, 221, 1], [5, 0, 221, 1]]));
 assert.ok(evaluate("Object.values(parseBoard(auto).clips).every(c=>c.link==='auto'&&c.next==='auto')"));
 assert.equal(evaluate("snapTail(39,226-39-17)"), 34);
 assert.equal(evaluate("snapRun(40,226-5-17)"), 39);
-// A settled reply outranks the guess: the server gave up the `auto` tails that would move a
-// rendered successor off its own take, and the preview must show the cut the queue will build.
+// A settled reply outranks the guess: the server measured a finished file (192f, not the 226f
+// this pass would generate), gave up the `auto` tails that would move a rendered successor off
+// its own take, and pinned the unrendered clip 2 into exactly the gap clip 3's take leaves.
 // It only counts while the reply still describes the board on screen, hence the matching key.
-evaluate("auto._h3DirectorUI.seam={clips:{"
-    + "1:{frames:226,context:0,tail:0,clip_status:{status:'ready',take:1}},"
-    + "2:{frames:226,context:39,tail:0,clip_status:{status:'stale'}},"
-    + "3:{frames:226,context:39,tail:0,clip_status:{status:'ready',take:1}}}};"
+evaluate("auto._h3DirectorUI.seam={fit:{'1':8,'2':8.875,'3':5.166667},clips:{"
+    + "1:{frames:226,context:0,tail:0,advance:192,measured:192,anchor_trim:0,clamped:0,clip_status:{status:'ready',take:1}},"
+    + "2:{frames:226,context:5,tail:0,advance:213,measured:0,anchor_trim:34,clamped:-8,clip_status:{status:'empty'}},"
+    + "3:{frames:124,context:0,tail:0,advance:124,measured:124,anchor_trim:0,clamped:0,clip_status:{status:'ready',take:1}}}};"
     + "auto._h3DirectorUI.seamKey=auto._h3DirectorUI.settingsKey;"
     + "refreshDirector(auto,true);");
 assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance,s.outStartFrame,s.block]))"),
-    JSON.stringify([[0, 0, 226, 0, 1], [39, 0, 187, 226, 1], [39, 0, 187, 413, 1]]));
+    JSON.stringify([[0, 0, 192, 0, 1], [5, 0, 213, 192, 1], [0, 0, 124, 405, 2]]));
+assert.match(evaluate("auto._h3DirectorUI.status.textContent"),
+    /clip 1: its take measures 192f, not the 226f the board would generate/);
+assert.match(evaluate("auto._h3DirectorUI.status.textContent"),
+    /clip 2: the rendered clip 3 holds .* so this one fills exactly 213f \(-8f off its field\)/);
+assert.match(evaluate("seamSummary(2, auto._h3DirectorUI.timeline[1], auto._h3DirectorUI.seam)"),
+    /clip 3's take pins it to 213f \(-8f off the field\)/);
 // A reply for a different board is stale: the panel goes back to its own optimistic geometry,
-// which only anchors on the clips its status reply reported as ready (clip 2 is stale).
+// which only anchors on the clips its status reply reported as ready (clip 2 is empty).
 evaluate("auto._h3DirectorUI.seamKey='other-board';refreshDirector(auto,true);");
-assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance]))"),
-    JSON.stringify([[0, 0, 226], [39, 34, 153], [0, 0, 226]]));
+assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance,s.block]))"),
+    JSON.stringify([[0, 0, 226, 1], [5, 0, 221, 1], [0, 0, 226, 2]]));
+// FIT DURATIONS TO THE CUT writes the settled numbers back into the board, so the field, the
+// timeline, the preview and the render all hold the same length; the settled reply belongs to
+// this board, so the rewrite is the server's, not the panel's guess at it.
+evaluate("auto._h3DirectorUI.seamKey=auto._h3DirectorUI.settingsKey;fitDurations(auto);");
+assert.equal(evaluate("JSON.stringify(Object.entries(parseBoard(auto).clips).map(([key,c])=>[key,c.seconds]))"),
+    JSON.stringify([["1", 8], ["2", 8.875], ["3", 5.166667]]));
+evaluate("auto._h3DirectorUI.seamKey='other-board';refreshDirector(auto,true);");
+assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.context,s.tail,s.advance,s.block]))"),
+    JSON.stringify([[0, 0, 192, 1], [5, 0, 221, 1], [0, 0, 124, 2]]));
 // The audio preview follows the cut, not the conditioned span: a chain-anchored clip is
 // rendered `frames` long but only its `advance` frames from `outStart` reach the cut, so the
 // board has to play the interval the clip file and the assembled video contain.
@@ -120,9 +144,9 @@ evaluate(`
         false, new Set([1,2]), true)[2];
 `);
 assert.equal(evaluate("JSON.stringify([anchored.frames,anchored.context,anchored.advance,anchored.outStartFrame])"),
-    JSON.stringify([107, 39, 68, 379]));
+    JSON.stringify([107, 39, 68, 447]));
 assert.equal(evaluate("JSON.stringify(Object.entries(audioPreviewWindow(anchored).cut).map(([k,v])=>[k,+(v*24).toFixed(4)]))"),
-    JSON.stringify([["start", 379], ["end", 447]]));
+    JSON.stringify([["start", 447], ["end", 515]]));
 assert.equal(evaluate("audioPreviewWindow(anchored).default"), "cut");
 // The timeline is the promise: a 7 s chain clip keeps 170 frames of its own in the cut
 // (7.083 s) and pays its 39-frame head anchor on top of that, same as core.block_plan.
@@ -130,7 +154,7 @@ evaluate("var ownCut = timelinePlan(22, 7, {version:3,clips:{1:{seconds:7},2:{se
 assert.equal(evaluate("JSON.stringify([ownCut.frames,ownCut.context,ownCut.advance,Math.round(ownCut.cutSeconds*1000)/1000,ownCut.shortBy])"),
     JSON.stringify([209, 39, 170, 7.083, 0]));
 assert.equal(evaluate("JSON.stringify(Object.entries(audioPreviewWindow(anchored).span).map(([k,v])=>[k,+(v*24).toFixed(4)]))"),
-    JSON.stringify([["start", 340], ["end", 447]]));
+    JSON.stringify([["start", 408], ["end", 515]]));
 // An unanchored clip has nothing to subtract: its cut and its span are the same interval.
 evaluate("var plain = timelinePlan(22, 9.4, {version:3,clips:{1:{seconds:9.4}}}, false, new Set(), true)[0];");
 assert.equal(evaluate("audioPreviewWindow(plain).default"), "span");
@@ -223,4 +247,4 @@ evaluate("panel.children[2].children[1].fire('click');");
 assert.equal(evaluate("JSON.stringify(attachmentKey(parseBoard(fileNode)))"), "[]");
 assert.equal(evaluate("clipFileLink(parseBoard(fileNode).clips['2'], fileNode._h3DirectorUI.files, 2).name"),
     "clip_0002_take_0002_00001-audio.mp4");
-console.log("Simple Director: explicit durations persist, edits shift later intervals, new clips get individual values, prompts survive, 10-second memory limit is respected. Chain lane: 226/39/34 advance 153, degrade with no take, 17-cycle tail snap, queue order and mutual-pin cycle. Clip files: automatic newest-take name, pinned file, unlinked clip, and the panel select plus UNLINK/RELINK write the board fields.");
+console.log("Simple Director: explicit durations persist, edits shift later intervals, new clips get individual values, prompts survive, 10-second memory limit is respected. Chain lane: the clip's own interval is the claim on the run and the anchors give frames back, a settled reply carries the measured take length and pins an unrendered clip into the gap its finished successor leaves, FIT writes those lengths back, degrade with no take, 17-cycle tail snap, queue order and mutual-pin cycle. Clip files: automatic newest-take name, pinned file, unlinked clip, and the panel select plus UNLINK/RELINK write the board fields.");

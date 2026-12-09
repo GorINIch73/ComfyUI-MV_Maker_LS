@@ -179,12 +179,50 @@ def record_anchor_fingerprint(record: dict) -> tuple | None:
 def make_take_record(clip: int, take: int, step: dict, width: int, height: int,
                      latent: str, mp4: str, prompt: str = "", created: str = "",
                      fps: int = FPS) -> dict:
+    # The sidecar is what a later plan re-scans: `start_frame` is where this take sits on the
+    # song and `advance` how long the clip really is, so the rendered file fixes both and only
+    # clips with nothing rendered around them can be moved or resized.
     record = dict(zip(_FINGERPRINT_KEYS, plan_fingerprint(step, width, height, fps)))
-    record.update({"clip": int(clip), "take": int(take), "latent": str(latent),
-                   "mp4": str(mp4), "prompt_hash": prompt_hash(prompt), "created": str(created)})
+    advance = step.get("advance", step["frames"] - step["context"] - step["tail"])
+    record.update({"clip": int(clip), "take": int(take), "advance": int(advance),
+                   "latent": str(latent), "mp4": str(mp4),
+                   "prompt_hash": prompt_hash(prompt), "created": str(created)})
     return record
 
 
+def recorded_placements(records, ready=None, pins=None, links=None) -> dict[int, dict]:
+    """Where and how long each take was rendered: `start_frame`, `context`, `advance`.
+
+    Only clips that are in play count (ready, not unlinked), and the take the board pins — by
+    number, or by the file it attached — wins over the newest one, exactly as `clip_status`
+    picks. Board JSON keys are strings, so both spellings of a clip number are accepted.
+    """
+    wanted = {int(key): int(value) for key, value in (pins or {}).items()
+              if str(key).lstrip("-").isdigit() and str(value).lstrip("-").isdigit()}
+    clips = {int(record["clip"]) for record in records
+             if str(record.get("clip", "")).lstrip("-").isdigit()}
+    if ready is not None:
+        clips &= {int(item) for item in ready}
+    placements = {}
+    for clip in sorted(clips):
+        mine = [record for record in records if int(record.get("clip", -1)) == clip]
+        take = wanted.get(clip)
+        if take is None:
+            attached = str((links or {}).get(clip, {}).get("file", "")).strip()
+            take = attached_take(attached) if attached else 0
+        chosen = next((record for record in mine
+                       if int(record.get("take", -1)) == take), None) if take else None
+        chosen = chosen or newest_of(mine)
+        if not chosen:
+            continue
+        frames, context, tail = (int(chosen.get(key, 0) or 0)
+                                 for key in ("frames", "context", "tail"))
+        advance = int(chosen.get("advance", 0) or 0) or frames - context - tail
+        if advance <= 0:
+            continue
+        placements[clip] = {"start_frame": int(chosen.get("start_frame", 0) or 0),
+                            "context": context, "advance": advance}
+    return placements
 
 
 def fingerprints_match(planned: tuple, recorded: tuple | None) -> bool:
@@ -287,7 +325,9 @@ def clip_status(clip: int, step: dict, records: list[dict], width: int, height: 
 
 def build_statuses(plan: dict, records: list[dict], width: int, height: int,
                    pins: dict | None = None, links: dict | None = None, clips_dir=None) -> dict:
-    pins = pins or {}
+    # A board spells clip numbers as JSON keys, the plan and the links as numbers.
+    pins = {int(key): value for key, value in (pins or {}).items()
+            if str(key).lstrip("-").isdigit()}
     links = links or {}
     return {clip: clip_status(clip, step, records, width, height, pins.get(clip),
                               links.get(clip), clips_dir)
@@ -599,6 +639,70 @@ def probe_frames(path, fps: int = FPS) -> int | None:
         return int(stream["nb_frames"])
     seconds = float(stream.get("duration") or 0.0)
     return round(seconds * fps) if seconds else None
+
+
+_probe_cache: dict[tuple, int | None] = {}
+
+
+def probe_frames_once(path, fps: int = FPS) -> int | None:
+    """`probe_frames` remembered per (path, mtime, size).
+
+    The board panel re-plans every half second and a plan wants every rendered take's real
+    length; ffprobe on an untouched file is the same answer every time.
+    """
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    key = (str(path), int(info.st_mtime_ns), int(info.st_size))
+    if key not in _probe_cache:
+        if len(_probe_cache) >= 512:
+            _probe_cache.clear()
+        _probe_cache[key] = probe_frames(path, fps)
+    return _probe_cache[key]
+
+
+def take_contribution(clips_dir, clip: int, record: dict | None = None,
+                      link: dict | None = None, fps: int = FPS) -> int:
+    """Frames a rendered take really contributes to the cut, measured from its own MP4.
+
+    The Chain lane trims both anchors out before saving, so the file's length is exactly the
+    contribution. A file that still carries them (saved before the trim, or attached by hand
+    from another renderer) gives its head rows to the predecessor and its tail rows to the
+    successor. 0 means nothing could be measured, which leaves the plan's own arithmetic in
+    charge instead of guessing a length.
+    """
+    attached = str((link or {}).get("file", "")).strip()
+    if attached:
+        path = resolve_clip_file(clips_dir, attached)
+    elif record:
+        path = resolve_clip_mp4(clips_dir, int(record.get("clip", clip)),
+                                int(record.get("take", 0) or 0), str(record.get("mp4", "")))
+    else:
+        path = ""
+    probed = probe_frames_once(path, fps) if path else None
+    if not probed:
+        return 0
+    record = record or {}
+    frames, head, tail = (int(record.get(key, 0) or 0)
+                          for key in ("frames", "context", "tail"))
+    keep = probed - head - tail if frames and abs(probed - frames) <= 1 else probed
+    return keep if keep > 0 else 0
+
+
+def measured_contributions(clips_dir, records: list[dict], links: dict[int, dict],
+                           ready, fps: int = FPS) -> dict[int, int]:
+    """Measured cut contribution of every clip that already has a finished file."""
+    contributions = {}
+    for clip in sorted(int(item) for item in ready):
+        link = links.get(clip) or {}
+        if link.get("unlinked"):
+            continue
+        record = newest_of([rec for rec in records if int(rec.get("clip", -1)) == clip])
+        frames = take_contribution(clips_dir, clip, record, link, fps)
+        if frames:
+            contributions[clip] = frames
+    return contributions
 
 
 def probe_has_audio(path) -> bool:

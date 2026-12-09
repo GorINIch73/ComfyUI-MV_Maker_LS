@@ -70,10 +70,18 @@ def plan_and_statuses(board_data: str, duration: float, project_name: str, targe
     links = seams.board_attachments(board)
     pins = board.get("pins", {}) or {}
     ready = seams.board_ready(links, records, dirs["clips"])
+    # What the finished files really contribute to the cut. A rendered or attached clip's
+    # interval is its own file's length, so every later clip sits on the song where that
+    # footage really puts it instead of where this pass guessed it would be.
+    measured = seams.measured_contributions(dirs["clips"], records, links, ready)
+    # And where each take says it sits: a rendered clip holds both its length and its offset,
+    # so an unrendered clip in front of it is planned to fill exactly the gap between them.
+    starts = seams.recorded_placements(records, ready, pins, links)
 
     def plan_pass(dropped: set[int], speculative: bool) -> dict:
         return block_plan(board_data, duration, allow_chain=seam_lane == "chain",
-                          ready=ready, no_tail=dropped, stop_at_board_end=speculative)[1]
+                          ready=ready, no_tail=dropped, stop_at_board_end=speculative,
+                          measured=measured, starts=starts)[1]
 
     dropped: set[int] = set()
     while True:
@@ -204,12 +212,20 @@ class MiniMaxH3SimpleDirectorLS:
         start, end = step["start_seconds"], min(duration, step["start_seconds"] + step["seconds"])
         coverage = sum(item["advance"] for item in plan.values())
         status = statuses[selected]
+        # The two ways the run can differ from what was asked for: the file on disk says how
+        # long the clip really is, and the anchors say how much of the run they had to give up.
+        measured = f", take measures {step['measured']}f" if step["measured"] else ""
+        trimmed = (f", anchors gave back {step['anchor_trim']}f "
+                   f"(head {step['context']}, tail {step['tail']})") if step["anchor_trim"] else ""
+        pinned = (f", pinned to the finished clip {selected + 1} ({step['clamped']:+d}f)"
+                  if step["clamped"] else "")
         summary = (f"{song_filename or 'Song'}: {duration:.3f}s -> {len(plan)} clips, "
                    f"{coverage} frames ({coverage / seams.FPS:.3f}s) of cut. "
                    f"Selected clip {selected}, {start:.3f}-{end:.3f}s, "
                    f"{step['frames']} H3 frames ({step['seconds']:.6f}s), "
                    f"block {step['block']}, head {step['context']}, tail {step['tail']}, "
-                   f"new {step['advance']}, bank {slot} ({bank.get('name', slot)}), "
+                   f"new {step['advance']}{measured}{trimmed}{pinned}, "
+                   f"bank {slot} ({bank.get('name', slot)}), "
                    f"take {assignment['take']}, status {status['status']}, "
                    f"file {Path(status.get('mp4') or 'none').name}")
         return (selected, start, step["frames"], assignment["prompt"], assignment["seed"],
@@ -673,6 +689,10 @@ def register_routes() -> None:
             "context_runs": list(CONTEXT_RUNS),
             "default_anchors": [DEFAULT_HEAD_FRAMES, DEFAULT_TAIL_FRAMES],
             "coverage_frames": sum(step["advance"] for step in plan.values()),
+            # The exact seconds each clip's own interval delivers, measured from its take when
+            # one exists: the board writes them back so what is typed is what is rendered.
+            "fit": {str(clip): round(step["advance"] / seams.FPS, 6)
+                    for clip, step in plan.items()},
             "clips": {str(clip): {**step, "clip_status": statuses[clip]}
                       for clip, step in plan.items()},
         })

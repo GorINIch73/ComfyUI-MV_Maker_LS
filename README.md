@@ -60,12 +60,21 @@ slice of the master song, so lip-sync never drifts.
 
 | Quantity | Rule | Example |
 | --- | --- | --- |
-| clip's own frames in the cut (`advance`) | what the board asks for, snapped to the frame grid | 7 s → 170 (7.083 s) |
+| clip's own frames in the cut (`advance`) | what the board asks for, snapped to the frame grid; the anchors give way before it does | 7 s → 170 (7.083 s) |
 | generated run `frames` | nearest `5 + 17k` run to `advance + context + tail`, at most 226 | 7 s + 39 + 34 → 226 |
 | head anchor `context` | an H3 run: 5, 22, 39, … | 39 |
 | tail anchor `tail` | a multiple of 17, otherwise the latent cut leaves the 5-step grid | 34 |
+| `anchor_trim` | frames the two anchors gave back so the clip kept its interval (`next: on` pins are never given up) | 9.4 s + both → 68 |
+| `measured` | a ready clip's contribution probed from its own MP4; the clips after it sit on those frames | take measures 144 of 153 |
+| `clamped` | how far the gap to a finished successor moved a clip off its own length | −68 |
 | short of the request | `short_by` frames lost to the grid, `capped` of them to the 226-frame ceiling | 7 s + both anchors → `capped` 17 |
 | end of the cut | set by the song, the last clip is shortened | — |
+
+The interval the board types is the first claim on the 226-frame run: when the run cannot
+carry the interval *and* both anchors, the tail gives frames back in whole latent cycles and
+the head keeps as much of its length as fits, down to the smallest legal 5-frame run. A board
+typed 9.4 s with default anchors therefore renders 221 frames of its own (9.208 s) with a
+5-frame head, not 153 frames with 39 — the number in the field is the number that plays.
 
 The board carries this per clip: `link` = `cut` / `chain` / `auto`, `next` =
 `off` / `auto` / `on`, plus `context` and `tail` frames, and `pins` chooses which take
@@ -86,6 +95,20 @@ neighbours were rendered at, and the join stays anchored one way (the successor 
 predecessor's head rows). `next: on` keeps the two-way anchor even then: the clip that asks for
 it is the one that needs the fresh take.
 
+A rendered take is just as exact in the other direction: its record carries the song offset
+(`start_frame`) and the length it delivers (`advance`), so a finished clip holds both its place
+and its length and every later clip is placed on the frames the footage really carries. A clip
+with no take yet, sitting between two finished neighbours, is planned to fill exactly the frames
+between them: generating or re-rolling it cannot move either neighbour, and nothing after them
+needs a new take. A gap that no single H3 run can fill is reported as an error naming the two
+clips, because either the successor's take or the interval has to change; clips with nothing
+rendered around them still follow the board's own durations. The status line names every case
+where a board number and the cut differ — a run too small for the request and its anchors,
+anchors given back, a take that measures another length, a clip pinned into a neighbour's gap —
+and `⤓ FIT DURATIONS TO THE CUT` writes the delivered lengths back into the board. A duration
+field also rewrites itself to the exact value on commit, so the field, the timeline, the audio
+preview, the queue order and the render all hold one number.
+
 Each rendered take leaves a record next to its latent, which is what makes that check
 possible:
 
@@ -93,7 +116,8 @@ possible:
 ComfyUI/output/video/h3_music_video_studio_ls/<project>/
   clips/     clip_0002_take_0001_00001-audio.mp4   trimmed to its window in the cut
   latents/   clip_0002_take_0001.pt               {"video": …, "audio": …}
-  takes/     clip_0002_take_0001.json             geometry fingerprint + paths
+  takes/     clip_0002_take_0001.json             geometry fingerprint + the offset and
+                                                  length it rendered at, and paths
   assembly_manifest.json
   assembled/ final.mp4, block_0001.mp4
 ```

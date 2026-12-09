@@ -81,10 +81,15 @@ def main(argv=None) -> int:
     links = seams.board_attachments(board_json)
     pins = board_json.get("pins", {}) or {}
     ready = seams.board_ready(links, records, dirs["clips"])
+    # Every finished file's real contribution to the cut: the parts are placed on the song at
+    # the frames the footage actually carries, the same numbers the Director plans with.
+    contributions = seams.measured_contributions(dirs["clips"], records, links, ready)
+    starts = seams.recorded_placements(records, ready, pins, links)
 
     def plan_pass(dropped: set[int], speculative: bool) -> dict:
         return core.block_plan(board, float(duration), allow_chain=True, ready=ready,
-                               no_tail=dropped, stop_at_board_end=speculative)[1]
+                               no_tail=dropped, stop_at_board_end=speculative,
+                               measured=contributions, starts=starts)[1]
 
     # The same fixed point the Director plans with: an `auto` tail that leaves a successor off
     # its take, or the cut short of the song, is dropped instead of cutting the master song
@@ -143,6 +148,17 @@ def main(argv=None) -> int:
         start, end = part["window"]
         print(f"  clip {part['clip']:>4} take {part['take']:>3} block {part['block']} "
               f"source frames {start}..{end} -> {part['frames']} frames at cut frame {part['start_frame']}")
+    # Where a take carries a different number of frames than the run was generated for, say so
+    # with the number the board has to hold for the next render to line up with this one.
+    for part in parts:
+        clip = int(part["clip"])
+        step = plan[clip]
+        asked = step["frames"] - step["context"] - step["tail"]
+        got = measured.get(clip, 0)
+        if got and got != asked:
+            print(f"note: clip {clip} carries {got}f where {asked}f were planned; its interval is "
+                  f"now {step['seconds']:.6f}s at cut frame {step['out_start']} "
+                  f"({step['out_start'] / seams.FPS:.3f}s)")
     if args.dry_run:
         for command in commands:
             print(" ".join(command))

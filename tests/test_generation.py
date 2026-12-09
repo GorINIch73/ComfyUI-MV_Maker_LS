@@ -152,19 +152,24 @@ class GenerationTests(unittest.TestCase):
 
     def test_block_plan_chained_block_overlaps_and_reports_trim(self):
         links = [("cut", 0), ("chain", 39), ("chain", 39), ("cut", 0), ("chain", 39)]
-        clips = {str(i): {"seconds": 9.4, "link": link, "context": context}
+        clips = {str(i): {"seconds": 6.0, "link": link, "context": context}
                  for i, (link, context) in enumerate(links, start=1)}
-        _, plan = core.block_plan(json.dumps({"clips": clips}), 36.0, allow_chain=True, ready=range(1, 6))
+        _, plan = core.block_plan(json.dumps({"clips": clips}), 28.0, allow_chain=True, ready=range(1, 6))
         steps = list(plan.values())
         # `next` is unset, so auto pins every clip whose successor is already rendered.
         self.assertEqual([step["next"] for step in steps], ["auto"] * 5)
-        self.assertEqual([step["frames"] for step in steps], [226] * 5)
         self.assertEqual([step["context"] for step in steps], [0, 39, 39, 0, 39])
         self.assertEqual([step["tail"] for step in steps], [34, 34, 34, 34, 0])
         self.assertEqual([step["trim"] for step in steps], [34, 73, 73, 34, 39])
-        self.assertEqual([step["start_frame"] for step in steps], [0, 153, 306, 498, 651])
+        # Both anchors fit on top of the 6 s interval, so the run grows to carry them and the
+        # clip still plays for its own interval: 141 frames unchained, 136 chained (the grid
+        # only delivers whole 17-frame cycles once a `5 + 17k` head is copied out).
+        self.assertEqual([step["advance"] for step in steps], [141, 136, 136, 141, 136])
+        self.assertEqual([step["frames"] for step in steps], [175, 209, 209, 175, 175])
+        self.assertEqual([step["anchor_trim"] for step in steps], [0, 0, 0, 0, 0])
+        self.assertEqual([step["start_frame"] for step in steps], [0, 102, 238, 413, 515])
         self.assertEqual([step["block"] for step in steps], [1, 1, 1, 2, 2])
-        self.assertEqual(sum(step["advance"] for step in steps), 877)
+        self.assertEqual(sum(step["advance"] for step in steps), 690)
 
     def test_board_v1_plans_like_upstream_and_normalizes_to_v2(self):
         v1 = json.dumps({"version": 1, "default": {"theme": 1},
@@ -204,22 +209,22 @@ class GenerationTests(unittest.TestCase):
             nodes.MiniMaxH3SimpleDirectorLS()._plan(audio, chained, 1)
 
     def test_seams_default_to_auto_on_both_sides(self):
-        board = json.dumps({"clips": {str(index): {"seconds": 9.4} for index in range(1, 4)}})
-        _, plan = core.block_plan(board, 22.0, allow_chain=True, ready={1, 2, 3})
+        board = json.dumps({"clips": {str(index): {"seconds": 6.0} for index in range(1, 4)}})
+        _, plan = core.block_plan(board, 16.0, allow_chain=True, ready={1, 2, 3})
         self.assertEqual([step["link"] for step in plan.values()], ["auto"] * 3)
         self.assertEqual([step["next"] for step in plan.values()], ["auto"] * 3)
         self.assertEqual([step["context"] for step in plan.values()], [0, 39, 39])
         self.assertEqual([step["tail"] for step in plan.values()], [34, 34, 0])
-        self.assertEqual([step["advance"] for step in plan.values()], [192, 153, 187])
+        self.assertEqual([step["advance"] for step in plan.values()], [141, 136, 136])
         self.assertEqual([step["block"] for step in plan.values()], [1, 1, 1])
         # Nothing rendered yet: auto degrades every join, which is the upstream timing.
-        _, fresh = core.block_plan(board, 22.0, allow_chain=True, ready=set())
+        _, fresh = core.block_plan(board, 16.0, allow_chain=True, ready=set())
         self.assertEqual([step["context"] for step in fresh.values()], [0, 0, 0])
-        self.assertEqual([step["advance"] for step in fresh.values()], [226, 226, 226])
+        self.assertEqual([step["advance"] for step in fresh.values()], [141, 141, 141])
         self.assertEqual([step["block"] for step in fresh.values()], [1, 2, 3])
         # The generation-only lane ignores auto, but still refuses an explicit anchor.
-        _, simple = core.block_plan(board, 22.0)
-        self.assertEqual([step["advance"] for step in simple.values()], [226, 226, 226])
+        _, simple = core.block_plan(board, 16.0)
+        self.assertEqual([step["advance"] for step in simple.values()], [141, 141, 141])
         with self.assertRaisesRegex(ValueError, "Chain workflow lane"):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
                                                  "2": {"seconds": 9.4, "next": "on"}}}), 22.0)
@@ -230,13 +235,17 @@ class GenerationTests(unittest.TestCase):
                                       "3": {"seconds": 9.4}}})
         _, plan = core.block_plan(board, 25.0, allow_chain=True, ready={1, 3})
         steps = list(plan.values())
-        self.assertEqual([step["context"] for step in steps], [0, 39, 0])
-        self.assertEqual([step["tail"] for step in steps], [0, 34, 0])
-        self.assertEqual([step["advance"] for step in steps], [226, 153, 226])
-        self.assertEqual([step["start_frame"] for step in steps], [0, 187, 379])
-        self.assertEqual([step["out_start_frame"] for step in steps], [0, 226, 379])
+        # A 9.4 s interval fills the 226-frame run on its own, so the auto anchors give way:
+        # the tail disappears and the head keeps the smallest legal run, leaving the clip its
+        # interval (221 frames is the grid's nearest to 226 for a chained clip).
+        self.assertEqual([step["context"] for step in steps], [0, 5, 0])
+        self.assertEqual([step["tail"] for step in steps], [0, 0, 0])
+        self.assertEqual([step["anchor_trim"] for step in steps], [0, 68, 0])
+        self.assertEqual([step["advance"] for step in steps], [226, 221, 226])
+        self.assertEqual([step["start_frame"] for step in steps], [0, 221, 447])
+        self.assertEqual([step["out_start_frame"] for step in steps], [0, 226, 447])
         self.assertEqual([step["block"] for step in steps], [1, 1, 2])
-        self.assertEqual(sum(step["advance"] for step in steps), 605)
+        self.assertEqual(sum(step["advance"] for step in steps), 673)
 
     def test_repaired_clip_is_clamped_between_both_neighbours(self):
         board = json.dumps({"clips": {"1": {"seconds": 9.4},
@@ -258,20 +267,24 @@ class GenerationTests(unittest.TestCase):
         _, plan = core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4, "next": "auto"},
                                                        "2": {"seconds": 9.4}}}), 17.0, allow_chain=True, ready={1})
         self.assertEqual(plan[1]["tail"], 0)
-        self.assertEqual(plan[2]["context"], 39)
+        # 9.4 s already fills one run, so the wanted 39-frame head shrinks to the smallest
+        # legal one instead of eating 39 frames off the clip's own interval.
+        self.assertEqual(plan[2]["context"], 5)
         with self.assertRaisesRegex(ValueError, "next must be one of"):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4, "next": "yes"}}}), 18.0, allow_chain=True)
 
-    def test_two_sided_anchors_leave_at_least_one_h3_period_to_generate(self):
-        # Both anchors ask for more than one generation can carry: the tail gives way first,
-        # the head takes the rest, and the clip keeps its one period of new material.
+    def test_two_sided_anchor_wants_give_way_to_the_clips_interval(self):
+        # Both anchors ask for far more than one generation can carry. They are wants: the tail
+        # goes first, the head keeps the smallest legal run, and the clip keeps its interval
+        # instead of being starved down to one H3 period of new material.
         board = json.dumps({"clips": {"1": {"seconds": 9.4},
                                       "2": {"seconds": 9.4, "link": "chain", "next": "on",
                                             "context": 1000, "tail": 1000},
                                       "3": {"seconds": 9.4}}})
         _, plan = core.block_plan(board, 16.0, allow_chain=True, ready={1, 2, 3})
-        self.assertEqual((plan[2]["context"], plan[2]["tail"]), (209, 0))
-        self.assertEqual(plan[2]["advance"], 17)
+        self.assertEqual((plan[2]["context"], plan[2]["tail"]), (5, 0))
+        self.assertEqual(plan[2]["advance"], 221)
+        self.assertEqual(plan[2]["anchor_trim"], 204)
 
     def test_trim_window_drops_both_anchors_from_picture_and_sound(self):
         window = seams.trim_window(226, 39, 34, 32000)
@@ -335,7 +348,7 @@ class GenerationTests(unittest.TestCase):
                 planned, statuses, _ = nodes.plan_and_statuses(
                     board, 13.0, "Proj", seams.OUTPUT_ROOT, "chain", 1088, 1920)
                 self.assertEqual([statuses[clip]["status"] for clip in (1, 2)], ["ready", "ready"])
-                self.assertEqual((planned[1]["tail"], planned[2]["context"]), (34, 39))
+                self.assertEqual((planned[1]["tail"], planned[2]["context"]), (34, 5))
                 with self.assertRaisesRegex(ValueError, "clip 1 anchors clip 2, but that take is stale"):
                     nodes.plan_and_statuses(stale_board, 13.0, "Proj", seams.OUTPUT_ROOT, "chain", 1088, 1920)
 
@@ -347,9 +360,9 @@ class GenerationTests(unittest.TestCase):
         statuses = {clip: {"status": "ready", "take": 1, "mp4": f"clip_{clip:04d}.mp4"} for clip in plan}
         parts = seams.assembly_plan(plan, statuses)
         self.assertEqual([part["start_frame"] for part in parts], [0, 192, 345])
-        self.assertEqual([part["frames"] for part in parts], [192, 153, 187])
+        self.assertEqual([part["frames"] for part in parts], [192, 153, 221])
         self.assertEqual(seams.verify_parts(parts, {1: 226, 2: 226, 3: 226}), [])
-        self.assertEqual([part["window"] for part in parts], [(0, 192), (39, 192), (39, 226)])
+        self.assertEqual([part["window"] for part in parts], [(0, 192), (39, 192), (5, 226)])
         command = seams.ffmpeg_command({"fps": 24, "song": "song.mp3", "parts": parts}, "final.mp4")
         joined = ";".join(command)
         self.assertIn("trim=start_frame=39:end_frame=192", joined)
@@ -357,14 +370,14 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(command[command.index("-map") + 1], "[v]")
         self.assertEqual(command[command.index("-map") + 3], "3:a")
         trimmed = seams.assembly_plan(plan, statuses)
-        self.assertEqual(seams.verify_parts(trimmed, {1: 192, 2: 153, 3: 187}), [])
-        self.assertEqual([part["window"] for part in trimmed], [(0, 192), (0, 153), (0, 187)])
+        self.assertEqual(seams.verify_parts(trimmed, {1: 192, 2: 153, 3: 221}), [])
+        self.assertEqual([part["window"] for part in trimmed], [(0, 192), (0, 153), (0, 221)])
         short = seams.assembly_plan(plan, statuses)
-        self.assertEqual(seams.verify_parts(short, {1: 150, 2: 153, 3: 187}),
+        self.assertEqual(seams.verify_parts(short, {1: 150, 2: 153, 3: 221}),
                          ["clip 1 has 150 frames, the cut needs at least 192"])
         capped = seams.assembly_plan(plan, statuses, 500)
         self.assertEqual([(part["frames"], part["advance"]) for part in capped],
-                         [(192, 192), (153, 153), (155, 187)])
+                         [(192, 192), (153, 153), (155, 221)])
 
     def test_assemble_cli_dry_run_reports_the_cut(self):
         board = json.dumps({"clips": {"1": {"seconds": 9.4, "next": "on"},
@@ -387,7 +400,7 @@ class GenerationTests(unittest.TestCase):
                 capture_output=True, text=True)
         self.assertEqual(report.returncode, 0, report.stderr)
         self.assertIn("2 parts, 312 frames = 13.000s of cut under 13.000s of song", report.stdout)
-        self.assertIn("trim=start_frame=39:end_frame=159", report.stdout)
+        self.assertIn("trim=start_frame=5:end_frame=125", report.stdout)
         self.assertIn("block_0001.mp4", report.stdout)
 
     def test_director_reports_seam_geometry_and_status(self):
@@ -405,9 +418,11 @@ class GenerationTests(unittest.TestCase):
                 result = nodes.MiniMaxH3SimpleDirectorLS().direct(
                     audio, 2, "Proj", board, "song.mp3", theme_1={"name": "bank"},
                     seam_lane="chain", canvas_width=1088, canvas_height=1920)
-        self.assertEqual(result[0:3], (2, 153 / 24, 226))
-        self.assertEqual(result[9:13], (39, 0, 187, 1))
-        self.assertEqual(result[13:15], ("ready", 379))
+        # The explicit `next: on` pin costs clip 1 its last frames (192 of the 226 it asked
+        # for); clip 2 keeps its own interval and copies only the 5-frame head that fits.
+        self.assertEqual(result[0:3], (2, 187 / 24, 226))
+        self.assertEqual(result[9:13], (5, 0, 221, 1))
+        self.assertEqual(result[13:15], ("ready", 413))
         self.assertEqual(result[15]["anchor_takes"], {1: 4})
         self.assertEqual(result[15]["neighbours"]["1"]["out_start_frame"], 0)
 
@@ -445,6 +460,79 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual((strict_plan[1]["tail"], strict_plan[2]["start_frame"]), (34, 136))
         self.assertEqual([strict_statuses[clip]["status"] for clip in (1, 2)], ["stale", "ready"])
         self.assertTrue(strict_statuses[1]["anchor_ok"])
+
+    def test_measured_take_length_moves_later_clips_onto_the_real_frames(self):
+        board = json.dumps({"clips": {"1": {"seconds": 8.0, "next": "on"},
+                                      "2": {"seconds": 8.0, "link": "chain", "next": "on"},
+                                      "3": {"seconds": 7.0, "link": "chain", "next": "on"},
+                                      "4": {"seconds": 6.0, "link": "chain", "next": "on"},
+                                      "5": {"seconds": 5.0, "link": "chain"}}})
+        # Clip 3's file carries 144 frames where the plan asked for 153: the cut places every
+        # later clip on the frames the footage really holds, while clip 3 keeps the latent
+        # geometry its take was rendered with, so re-rolling it still matches its neighbours.
+        measured = {1: 192, 2: 153, 3: 144, 4: 144, 5: 120}
+        fitted, plan = core.block_plan(board, 31.0, allow_chain=True, ready=range(1, 6),
+                                       measured=measured)
+        steps = [plan[clip] for clip in sorted(plan)]
+        self.assertEqual([step["advance"] for step in steps], [192, 153, 144, 144, 120])
+        self.assertEqual([step["out_start_frame"] for step in steps], [0, 192, 345, 489, 633])
+        self.assertEqual([step["start_frame"] for step in steps], [0, 153, 306, 450, 594])
+        self.assertEqual([step["frames"] for step in steps], [226, 226, 226, 209, 158])
+        self.assertEqual([step["measured"] for step in steps], [192, 153, 144, 144, 120])
+        self.assertEqual(plan[3]["short_by"], 168 - 144)
+        # The board is written back with the number the cut delivers, so typing it again keeps
+        # this render's timing instead of drifting further along the song.
+        self.assertAlmostEqual(json.loads(fitted)["clips"]["3"]["seconds"], 144 / 24)
+
+    def test_a_clip_between_finished_neighbours_fills_exactly_their_gap(self):
+        recorded = json.dumps({"clips": {str(clip): {"seconds": 5.0} for clip in range(1, 5)}})
+        _, full = core.block_plan(recorded, 18.0, ready=range(1, 5))
+        self.assertEqual([full[clip]["advance"] for clip in (1, 2, 3, 4)], [124] * 4)
+        # Clip 3 was never rendered and the board now asks for 8 s of it. The take records say
+        # clip 4 starts at frame 372, so clip 3 takes the 124 frames left in front of it and
+        # clip 4 stays where it is: nothing that is already rendered has to be re-rendered.
+        board = json.dumps({"clips": {"1": {"seconds": 5.0}, "2": {"seconds": 5.0},
+                                      "3": {"seconds": 8.0}, "4": {"seconds": 5.0}}})
+        starts = {4: {"start_frame": full[4]["start_frame"], "context": full[4]["context"]}}
+        fitted, plan = core.block_plan(board, 18.0, ready={1, 2, 4}, starts=starts)
+        self.assertEqual((plan[3]["advance"], plan[3]["clamped"]), (124, -68))
+        self.assertEqual(plan[3]["short_by"], 192 - 124)
+        self.assertEqual(plan[4]["out_start_frame"], 372)
+        self.assertAlmostEqual(json.loads(fitted)["clips"]["3"]["seconds"], 124 / 24)
+        # A gap no single H3 run can fill is named, not quietly rounded into the nearest one.
+        with self.assertRaisesRegex(ValueError, "clip 3 must fill exactly 100 frames"):
+            core.block_plan(board, 18.0, ready={1, 2, 4},
+                            starts={4: {"start_frame": 348, "context": 0}})
+        with self.assertRaisesRegex(ValueError, "more than one"):
+            core.block_plan(board, 18.0, ready={1, 2, 4},
+                            starts={4: {"start_frame": 548, "context": 0}})
+
+    def test_recorded_placements_follow_the_pinned_or_attached_take(self):
+        def record(clip, take, frames, start, created):
+            return seams.make_take_record(clip, take, {"frames": frames, "start_frame": start,
+                                                       "context": 0, "tail": 0,
+                                                       "advance": frames}, 1088, 1920,
+                                          f"{clip}.pt", f"{clip}", "", created)
+        first, newer = record(1, 1, 124, 0, "2026-12-01T10:00:00"), record(1, 2, 158, 124, "2026-12-01T11:00:00")
+        self.assertEqual((first["advance"], first["start_frame"]), (124, 0))
+        self.assertEqual(seams.recorded_placements([first, newer], ready={1}),
+                         {1: {"start_frame": 124, "context": 0, "advance": 158}})
+        # A board pins clip numbers as JSON keys and may name the take or the file to use.
+        self.assertEqual(seams.recorded_placements([first, newer], ready={1}, pins={"1": 1}),
+                         {1: {"start_frame": 0, "context": 0, "advance": 124}})
+        self.assertEqual(seams.recorded_placements([first, newer], ready={1},
+                                                   links={1: {"file": "clip_0001_take_0001.mp4"}}),
+                         {1: {"start_frame": 0, "context": 0, "advance": 124}})
+        self.assertEqual(seams.recorded_placements([first, newer], ready=set()), {})
+        self.assertEqual(seams.recorded_placements([], ready={1}), {})
+
+    def test_board_pins_reach_clip_status_whatever_key_form_the_board_uses(self):
+        step = {"frames": 124, "start_frame": 0, "context": 0, "tail": 0, "advance": 124}
+        takes = [seams.make_take_record(1, take, step, 1088, 1920, "1.pt", "1", "", created)
+                 for take, created in ((1, "2026-12-01T10:00:00"), (2, "2026-12-01T11:00:00"))]
+        self.assertEqual(seams.build_statuses({1: step}, takes, 1088, 1920)[1]["take"], 2)
+        pinned = seams.build_statuses({1: step}, takes, 1088, 1920, pins={"1": 1})[1]
+        self.assertEqual((pinned["status"], pinned["take"]), ("ready", 1))
 
     def test_board_file_link_pins_a_take_detaches_a_clip_or_reports_a_missing_file(self):
         step2 = {"frames": 141, "start_frame": 141, "context": 0, "tail": 0}
@@ -492,7 +580,9 @@ class GenerationTests(unittest.TestCase):
                     nodes.plan_and_statuses(json.dumps(board), 13.0, "Proj", seams.OUTPUT_ROOT,
                                             "chain", 1088, 1920)
                 # Even with the join degraded to a hard cut, clip 2 was rendered with a
-                # 39-frame head at another song position, so its take is stale too.
+                # 5-frame head at another song position, so its take is stale too. Clip 1 is
+                # only a placeholder now: the plan still keeps it out of the way of clip 2's
+                # rendered place (192 frames, not the 226 its own field asks for).
                 board["clips"]["2"]["link"] = "auto"
                 board["clips"]["1"]["next"] = "off"
                 plan, statuses, _ = nodes.plan_and_statuses(json.dumps(board), 13.0, "Proj",
@@ -503,7 +593,8 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(statuses[1]["status"], "detached")
         self.assertEqual(statuses[2]["status"], "stale")
         self.assertEqual((plan[2]["context"], plan[2]["block"]), (0, 2))
-        self.assertEqual(summary, ("detached", 452))
+        self.assertEqual((plan[1]["advance"], plan[1]["clamped"]), (192, -34))
+        self.assertEqual(summary, ("detached", 418))
 
     def test_preview_parts_cut_the_record_seam_windows(self):
         with tempfile.TemporaryDirectory() as tmp:

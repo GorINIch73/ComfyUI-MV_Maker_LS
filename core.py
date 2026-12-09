@@ -116,6 +116,48 @@ def snap_tail(requested, cap: int) -> int:
     return upper if upper <= cap and upper - want < want - lower else lower
 
 
+def nearest_cycle(frames) -> int:
+    """Nearest whole number of 17-frame cycles, the shorter one on an exact midpoint.
+
+    A chained clip contributes a `5 + 17k` run minus a `5 + 17j` head anchor and a whole
+    number of tail cycles, i.e. always a multiple of 17: this is the length its own interval
+    rounds to, so an anchor never moves the cut further from what the board asked for than
+    the H3 grid itself does.
+    """
+    want = max(TAIL_CYCLE, int(frames))
+    lower = (want // TAIL_CYCLE) * TAIL_CYCLE
+    upper = lower + TAIL_CYCLE
+    return lower if want - lower <= upper - want else upper
+
+
+def anchors_for_cut(clip: int, head_want: int, tail_want: int, advance: int) -> tuple[int, int, int]:
+    """`(frames, head, tail)` for a clip that must contribute exactly `advance` frames.
+
+    The run has to stay on the H3 grid and inside one generation: a head anchor is itself
+    `5 + 17k` frames, so only a cut of whole 17-frame cycles can carry one, while a cut of
+    `5 + 17k` frames is necessarily an unchained clip. What the 226-frame ceiling leaves over
+    goes to the anchors as far as they want it.
+    """
+    advance = int(advance)
+    if advance < MIN_NEW_FRAMES:
+        raise ValueError(f"clip {clip} has {advance} frames between its neighbours, which leaves no "
+                         "H3 period to generate: shorten a neighbour's take or unlink it")
+    if advance > MAX_GENERATION_FRAMES:
+        raise ValueError(f"clip {clip} has {advance} frames between its neighbours, more than one "
+                         f"{MAX_GENERATION_FRAMES}-frame H3 run: split that interval into two clips")
+    head_want, tail_want = max(0, int(head_want or 0)), max(0, int(tail_want or 0))
+    if advance % TAIL_CYCLE:
+        if (advance - 5) % TAIL_CYCLE:
+            raise ValueError(f"clip {clip} must fill exactly {advance} frames between the take before it "
+                             f"and clip {clip + 1}'s take, which no single H3 run delivers: re-render "
+                             f"clip {clip + 1} where the plan puts it, or unlink it")
+        head_want = 0        # a `5 + 17k` interval has no room for a `5 + 17j` head anchor
+    room = MAX_GENERATION_FRAMES - advance
+    head = snap_run(head_want, room)
+    tail = snap_tail(tail_want, room - head)
+    return advance + head + tail, head, tail
+
+
 def _mode(value, allowed: tuple, clip: int, field: str) -> str:
     mode = str(value).strip().lower()
     if mode not in allowed:
@@ -126,15 +168,22 @@ def _mode(value, allowed: tuple, clip: int, field: str) -> str:
 def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
                ready=(), head_default: int = DEFAULT_HEAD_FRAMES,
                tail_default: int = DEFAULT_TAIL_FRAMES,
-               no_tail=(), stop_at_board_end: bool = False) -> tuple[str, dict[int, dict]]:
+               no_tail=(), stop_at_board_end: bool = False,
+               measured: dict[int, int] | None = None,
+               starts: dict[int, dict] | None = None) -> tuple[str, dict[int, dict]]:
     """Frame plan for the clip board: durations, song offsets, blocks and seams.
 
     The board's per-clip `seconds` is the clip's own interval on the timeline: the frames it
     contributes to the cut (`advance`). With a seam the two anchors are rendered on top of
     that, so `frames = cut + context + tail` snapped to the legal H3 grid; the anchor frames
     are conditioned and trimmed back out, which is why they never shorten the clip the user
-    sees. `MAX_GENERATION_FRAMES` caps one generation at 226 frames, and when a long request
-    plus its anchors cannot fit under that cap the plan reports the lost frames in `short_by`.
+    sees. The interval is the first claim on the run: when the 226-frame cap
+    (`MAX_GENERATION_FRAMES`) cannot carry the interval and both anchors, the head keeps as
+    much of its length as fits and the tail gives frames back in whole latent cycles
+    (`anchor_trim`), so the clip still plays for as long as the H3 grid allows it to. A
+    chained head never drops below the smallest legal run and an explicit `next: on` pin is
+    never given up for the interval; a request whose own interval already fills the ceiling
+    keeps a shorter cut, reported in `short_by` / `capped`.
 
     Each clip carries two anchors: `context` head frames copied from the previous
     clip's tail and `tail` frames pinned from the next clip's head. Anchors are
@@ -156,6 +205,21 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
     the song. `auto` never demands an anchor, so the generation-only lane
     keeps the upstream timing — contiguous intervals, no overlap — and only an explicit
     `chain` / `on` asks for the Chain lane.
+
+    `measured` maps a ready clip to the frames its rendered file really contributes to the
+    cut (`seams.measured_contributions`, measured with ffprobe). Reality outranks this
+    pass's arithmetic for a clip that is already rendered: the measured length becomes its
+    `advance`, so every later clip is placed on the song where the finished footage actually
+    puts it, and the board's own `seconds` normalizes to the length that is on disk. The
+    clip's latent geometry (`frames`, `context`, `tail`) stays the grid value the anchors
+    need, so a measured difference moves the timeline without invalidating the seam.
+
+    `starts` maps a clip with a take record to the geometry that take was rendered with
+    (`start_frame`, `context`). A rendered successor keeps that place: an unrendered clip in
+    front of it is clamped to exactly the frames between them (`clamped` in its step), so a
+    clip can be generated or re-rolled between finished neighbours without shifting either of
+    them, and only clips with nothing rendered around them follow the board's own durations.
+    A gap that no legal H3 run can fill is named instead of being rounded away.
     """
     board = json.loads(board_data or "{}")
     if not isinstance(board, dict):
@@ -208,6 +272,7 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
                 tail_want = max(0, int(merged.get("tail", tail_default) or 0))
             elif next_mode == "on":
                 raise ValueError(f"clip {index} pins clip {index + 1}, which has no ready take")
+        head_wanted, tail_wanted = head_want, tail_want
 
         uncapped = h3_frame_length(requested_seconds + (head_want + tail_want) / 24.0)
         frames = min(MAX_GENERATION_FRAMES, uncapped)
@@ -223,9 +288,45 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
                 f"clip {index} is chained but {frames} frames leave no room for a legal context run")
         tail = snap_tail(tail_want, frames - head - MIN_NEW_FRAMES) if tail_want else 0
 
+        # The clip's own interval outranks an `auto` anchor: whenever the sizing above delivers
+        # less than the H3 grid would have delivered for that interval, the anchors hand frames
+        # back, the head keeping as much of its wanted length as fits and the tail giving way in
+        # whole latent cycles. A join the board demanded is not traded away: a chained head
+        # keeps at least the smallest legal run, and an explicit `next: on` keeps its pin.
+        anchor_trim = 0
+        wanted_frames = int(round(requested_seconds * 24.0))
+        own = (nearest_cycle(wanted_frames) if head
+               else min(h3_frame_length(requested_seconds), MAX_GENERATION_FRAMES))
+        if frames - head - tail < own:
+            room = frames - own
+            if room >= (MIN_ANCHOR_FRAMES if head else 0):
+                shorter_head = snap_run(head_want, room) if head_want else 0
+                shorter_tail = snap_tail(tail_want, room - shorter_head) if tail_want else 0
+                keeps_head = shorter_head >= MIN_ANCHOR_FRAMES if head_want else True
+                keeps_pin = not (next_mode == "on" and shorter_tail < tail)
+                if keeps_head and keeps_pin:
+                    anchor_trim = max(0, head + tail - shorter_head - shorter_tail)
+                    head, tail = shorter_head, shorter_tail
+
+        measured_frames = int((measured or {}).get(index, 0) or 0) if index in ready else 0
+        # A finished successor holds its recorded place on the song. An unrendered clip
+        # therefore fills exactly the frames between its own position on the cut and that
+        # successor's head anchor, however long the board asked for: generating or re-rolling
+        # a clip between rendered neighbours cannot move either of them, and only clips with
+        # nothing rendered on either side are free to be resized.
+        clamped = 0
+        follower = (starts or {}).get(index + 1)
+        if follower and measured_frames == 0 and index not in ready:
+            gap = int(follower.get("start_frame", 0)) + int(follower.get("context", 0)) - out_start
+            planned = frames - head - tail
+            if gap > 0 and gap != planned:
+                frames, head, tail = anchors_for_cut(index, head_wanted, tail_wanted, gap)
+                clamped = gap - planned
+                anchor_trim = max(0, head_wanted + tail_wanted - head - tail)
+
         if head == 0 and index > 1:
             block += 1
-        advance = frames - head - tail
+        advance = measured_frames if measured_frames > 0 else frames - head - tail
         start_frame = out_start - head
         plan[index] = {
             "frames": frames,
@@ -245,6 +346,12 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
             # `capped` is non-zero, the 226-frame ceiling on one H3 generation.
             "short_by": max(0, int(round(requested_seconds * 24.0)) - advance),
             "capped": uncapped - frames,
+            # Frames the two anchors gave back so the clip could keep its interval, the frames
+            # the rendered file was measured to contribute (0 = nothing measured yet), and how
+            # much the gap between finished neighbours moved the clip off its own length.
+            "anchor_trim": anchor_trim,
+            "measured": measured_frames,
+            "clamped": clamped,
         }
         entry.update({"seconds": advance / 24.0, "link": link, "next": next_mode,
                       "context": head, "tail": tail, "block": block})
