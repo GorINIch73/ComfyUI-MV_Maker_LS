@@ -47,7 +47,12 @@ Two native H3 mechanisms carry a seam, no core patches:
 - **Head anchor** — the previous clip's latent rows go into
   `MiniMaxH3SongMaskedAVContext` as `source_latent` + `context_length`. That node copies
   the *tail* rows of the source latent and insists on `tail_start % 5 == 0`, so the saved
-  latent is cut exactly at the join before it is handed over.
+  latent is cut exactly at the join before it is handed over. If the `.pt` sidecar is
+  missing (older take, deleted file, Simple-lane clip), the Chain workflow's Seam Latents
+  node decodes the clip's own last frames through the connected video VAE and re-encodes
+  them on the same H3 grid; a clip shorter than the context repeats its last frame. The
+  same fallback supplies a missing successor sidecar from the successor's first tail
+  frames, so a usable clip file is enough to keep a seam.
 - **Tail anchor** — the next clip's latent rows are attached to the positive conditioning
   as `minimax_keyframes` at `resolved_frame_index = frames - tail`, the same guide the
   model uses for keyframes. The rows are sliced out of the neighbour's latent, so there is
@@ -118,12 +123,16 @@ possible:
 ```text
 ComfyUI/output/video/h3_music_video_studio_ls/<project>/
   clips/     clip_0002_take_0001_00001-audio.mp4   trimmed to its window in the cut
-  latents/   clip_0002_take_0001.pt               {"video": …, "audio": …}
-  takes/     clip_0002_take_0001.json             geometry fingerprint + the offset and
+  latents/   clip_0002_take_0001_00001.pt         {"video": …, "audio": …}
+  takes/     clip_0002_take_0001_00001.json       geometry fingerprint + the offset and
                                                   length it rendered at, and paths
   assembly_manifest.json
   assembled/ final.mp4, block_0001.mp4
 ```
+
+The five-digit suffix is the render version: re-rendering the same take writes
+`_00002` for the clip, its latent and its take record, so every earlier version keeps
+the latent that a successor clip anchors on when the board pins that file again.
 
 Assembling happens outside ComfyUI, so it costs no VRAM and can be re-run after every
 re-take. It recomputes the plan from the same board, verifies every anchor, measures each
@@ -137,10 +146,11 @@ python3 tools/assemble.py --project "My Music Video" \
 # add --dry-run to print the ffmpeg commands instead of running them
 ```
 
-The same geometry is served to the frontend through `GET /mvls_ls/status`
+The same geometry is served to the frontend through `POST /mvls_ls/status` with a JSON body
 (`project`, `board`, `song_seconds`, `target_root`, `seam_lane`, `width`, `height`), which
 returns the per-clip plan plus `clip_status` = `empty` / `ready` / `stale` / `detached` /
-`missing`.
+`missing`. The board is posted rather than queried because a project's prompts push a GET
+URL past the server's request-line limit.
 
 ## Clip files and preview
 
@@ -157,11 +167,18 @@ Unlinking is how a take gets rejected without deleting it: the clip leaves `read
 `chain` / `on` join refuses to queue, an `auto` join degrades to a hard cut, and assembly
 stops at that clip instead of cutting a rejected take into the master-song timeline. A pin
 to a file that has disappeared is reported `missing`. Later clips anchored on an unlinked
-clip go `stale`, because their own head anchor is gone.
+clip go `stale`, because their own head anchor is gone. **CLEAR FILE ATTACHMENTS** removes
+every `file` pin and `unlinked` mark at once — use it after changing the project or output
+folder so old filenames stop shadowing the takes in the new one; durations, prompts, takes
+and seam settings are left as they are. A pinned file that no longer exists in the current
+clips folder is also dropped automatically on the next folder scan (as long as the folder
+itself exists), so deleted or moved clips fall back to the newest take for their number.
 
-`MiniMaxH3LsClipPlayerLS` ("H3 LS — Clip Player") is an independent surface with no
-connections: it lists the clips that have a video in the project folder and plays the
-selection through the same seam windows `tools/assemble.py` cuts.
+`MiniMaxH3LsClipPlayerLS` ("H3 LS — Clip Player") lists the clips that have a video in
+the project folder and plays the selection through the same seam windows `tools/assemble.py`
+cuts. Its `project_name` and `target_root` inputs follow the Director's outputs through the
+graph links, so changing the folder on the Director updates the player's scan on its own;
+the player's own saved widget copy is not used while those inputs are linked.
 
 - **as in the cut** — each part is trimmed to the frames that will really be adjacent, so
   the join itself is what you judge.
@@ -275,9 +292,13 @@ anchors cannot always fit — the plan then reports the lost frames (`short_by`,
 `capped` come from that ceiling) and the Director names the clips affected. Shorten the clip or
 its anchors to get the requested length back.
 
-The duration field's up/down arrows walk the lengths the cut can really deliver, not 0.01 s
-of a request the fit then discards: one frame (1/24 s) per click on an exact cut, the next
-H3 grid value otherwise. For a frame-exact length set the clip's **Pin the next clip** to
+The duration field's ▲/▼ buttons (and ArrowUp/ArrowDown in the field) walk the lengths the
+cut can really deliver, not 0.01 s of a request the fit then discards: one frame (1/24 s) per
+click on an exact cut, the next H3 grid value otherwise. The browser's own number spinner is
+hidden — its 1/24 step rounded field values to the grid before stepping and swallowed clicks
+in one direction. A clip whose own take is rendered, or whose next clip's take keeps
+its recorded place, has a fixed length: arrows and manual edits refuse and the status names
+the clip to unlink first. For a frame-exact length set the clip's **Pin the next clip** to
 `off` and the next clip's **Seam before this clip** to `cut`: the generated run then covers
 the request and Seam Trim drops the extra tail frames, so 6.2 s stays 6.208 s instead of
 snapping to 5.875/6.583 s. That join is a hard cut — a successor cannot copy a head anchor

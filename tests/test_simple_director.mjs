@@ -131,11 +131,16 @@ assert.equal(evaluate("auto._h3DirectorUI.timeline[1].advance"), 221);
 // fresh refresh would parse no longer matches the key the status was requested with.
 evaluate("var norm=parseBoard(auto);"
     + "for(let i=1;i<=auto._h3DirectorUI.clipCount;i++)ensureClip(norm,i);saveBoard(auto,norm);");
-evaluate("api.fetchApi=async(url)=>{api._statusUrl=url;return({json:async()=>auto._h3Settled});};");
+evaluate("api.fetchApi=async(url,init)=>{api._statusUrl=url;api._statusInit=init;return({json:async()=>auto._h3Settled});};");
 await evaluate("fetchSeamStatus(auto, auto._h3DirectorUI.settingsKey)");
+// The board travels in a POST body: every clip prompt in a GET query outgrows the server's
+// request-line limit, which kills the reply before the route can answer.
+assert.equal(evaluate("api._statusUrl"), "/mvls_ls/status");
+assert.equal(evaluate("api._statusInit.method"), "POST");
+assert.equal(evaluate("JSON.parse(api._statusInit.body).target_root"), "video/h3_music_video_studio_ls");
+assert.match(evaluate("JSON.parse(api._statusInit.body).board"), /"clips"/);
 // The plan must come from the same folder as the clip files, or the preview mirrors another
 // project's takes (the default root) while the render reads this board's.
-assert.match(evaluate("api._statusUrl"), /target_root=video%2Fh3_music_video_studio_ls/);
 assert.equal(evaluate("JSON.stringify(auto._h3DirectorUI.timeline.map(s=>[s.advance,s.outStartFrame]))"),
     JSON.stringify([[192, 0], [213, 192], [124, 405]]));
 // The audio panel reads this window, so what is heard has to end where the assembled cut ends.
@@ -219,6 +224,65 @@ assert.equal(evaluate("parseBoard(widen).clips['4'].seconds"), 7.791667);
 assert.equal(evaluate("JSON.stringify(queueOrder([{index:1,context:0,tail:34},{index:2,context:0,tail:0}],[1,2],new Set()).ordered)"), "[2,1]");
 assert.equal(evaluate("JSON.stringify(queueOrder([{index:1,context:0,tail:34},{index:2,context:39,tail:0}],[1,2],new Set()).cycle)"), "[1,2]");
 assert.equal(evaluate("JSON.stringify(queueOrder([{index:1,context:0,tail:34},{index:2,context:39,tail:0}],[1,2],new Set([1,2])).ordered)"), "[1,2]");
+// A clip whose next neighbour has a finished take is pinned to the gap: its own arrows and
+// manual edit must refuse instead of walking into 7.083/5.667 values the server overwrites.
+evaluate(`
+    var holdSong={widgets:[{name:'audio',value:'hold.mp3'}]};
+    var holdGraph={links:{11:{origin_id:11}},getNodeById:id=>holdSong,setDirtyCanvas(){}};
+    var holdNode={type:'MiniMaxH3SimpleDirectorLS',graph:holdGraph,inputs:[{name:'master_audio',link:11}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:1,take:1},clips:{
+            1:{seconds:7.291667,link:'auto',next:'auto'},
+            2:{seconds:6.375,link:'auto',next:'auto'},
+            3:{seconds:7.083333,link:'auto',next:'auto'}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:2},
+        {name:'project_name',value:'P'},{name:'seam_lane',value:'chain'}],
+        _h3DirectorUI:{selected:new Set([2]),status:{},settingsKey:''}};
+    renderDirector=()=>{};
+    durationCache.set('hold.mp3',20);
+    refreshDirector(holdNode,true);
+    holdNode._h3DirectorUI.seam={clips:{
+        1:{frames:175,context:0,tail:0,advance:175,measured:175,anchor_trim:0,clamped:0,held_by:0,clip_status:{status:'ready',take:1}},
+        2:{frames:192,context:39,tail:0,advance:153,measured:0,anchor_trim:0,clamped:0,held_by:3,clip_status:{status:'detached'}},
+        3:{frames:175,context:0,tail:0,advance:170,measured:170,anchor_trim:0,clamped:0,held_by:0,clip_status:{status:'stale',take:1}}}};
+    holdNode._h3DirectorUI.seamKey=holdNode._h3DirectorUI.settingsKey;
+    refreshDirector(holdNode,true);
+`);
+assert.match(evaluate("durationLockReason(holdNode._h3DirectorUI, 2)"), /pinned to the gap before rendered clip 3/);
+assert.equal(evaluate("holdNode._h3DirectorUI.timeline[1].heldBy"), 3);
+assert.equal(evaluate("stepClipDuration(holdNode, 2, 1)"), false);
+assert.equal(evaluate("stepClipDuration(holdNode, 2, -1)"), false);
+assert.equal(evaluate("parseBoard(holdNode).clips['2'].seconds"), 6.375);
+assert.match(evaluate("holdNode._h3DirectorUI.status.textContent"), /UNLINK clip 3/);
+// Explicit step buttons replace the native spinner, whose 1/24 step snapped rounded field
+// values and swallowed clicks in one direction. Both buttons and the field arrows call
+// stepClipDuration; the buttons must walk down and up from the same value.
+assert.equal(evaluate("durationText(187 / 24)"), "7.791667");
+evaluate(`
+    if (typeof document === 'undefined') {
+        document={createElement:tag=>({tag,style:{},children:[],disabled:false,value:'',title:'',
+            get textContent(){return this._text||''},set textContent(v){this._text=v},
+            append(...items){this.children.push(...items)},
+            addEventListener(name,handler){(this._events??={})[name]=handler},
+            fire(name){this._events?.[name]?.({preventDefault(){},stopPropagation(){}})}})};
+    }
+    var stepBSong={widgets:[{name:'audio',value:'stepb.mp3'}]};
+    var stepBGraph={links:{12:{origin_id:12}},getNodeById:id=>stepBSong,setDirtyCanvas(){}};
+    var stepBNode={type:'MiniMaxH3SimpleDirectorLS',graph:stepBGraph,inputs:[{name:'master_audio',link:12}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:1,take:1},clips:{
+            1:{seconds:7.791667,link:'auto',next:'auto'}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:1},
+        {name:'project_name',value:'P'},{name:'seam_lane',value:'chain'}],
+        _h3DirectorUI:{selected:new Set([1]),status:{},settingsKey:''}};
+    renderDirector=()=>{};
+    durationCache.set('stepb.mp3',12);
+    refreshDirector(stepBNode,true);
+    var stepBtns=durationStepButtons(stepBNode,1);
+`);
+assert.equal(evaluate("stepBtns.map(b=>b.textContent).join('')"), "▼▲");
+evaluate("stepBtns[0].fire('click');");
+assert.equal(evaluate("parseBoard(stepBNode).clips['1'].seconds"), 7.291667);
+evaluate("stepBtns[1].fire('click');");
+assert.equal(evaluate("parseBoard(stepBNode).clips['1'].seconds"), 8);
 // Clip file links: the newest file of the clip's own take number is automatic, a pinned
 // file wins over it, and an unlinked clip has no file at all.
 evaluate(`
@@ -249,6 +313,44 @@ assert.equal(evaluate("JSON.stringify(attachmentKey(linked))"),
     JSON.stringify([[2, true, ""], [3, false, "clip_0003_take_0001_00001-audio.mp4"]]));
 assert.equal(evaluate("linked.clips[3].file"), "clip_0003_take_0001_00001-audio.mp4");
 assert.equal(evaluate("'file' in linked.clips[2] || 'unlinked' in linked.clips[4]"), false);
+// A request above one run's ceiling keeps the longest interval the grid delivers instead of
+// shaking the anchors loose: typing 10 s on a chained clip must give the same 221 f (9.208 s)
+// the arrows stop at, not fall back to a fuller head and 187 f.
+evaluate(`
+    var longPlan = timelinePlan(30, 7, {version:3,clips:{
+        1:{seconds:7},2:{seconds:10,link:'chain'},3:{seconds:7}}}, false, new Set([1]), true);
+`);
+assert.equal(evaluate("JSON.stringify([longPlan[1].context,longPlan[1].tail,longPlan[1].advance,longPlan[1].anchorTrim])"),
+    JSON.stringify([5, 0, 221, 34]));
+evaluate(`
+    var pinnedPlan = timelinePlan(30, 7, {version:3,clips:{
+        1:{seconds:7},2:{seconds:10,link:'chain',next:'on'},3:{seconds:7}}}, false, new Set([1,3]), true);
+`);
+assert.equal(evaluate("JSON.stringify([pinnedPlan[1].context,pinnedPlan[1].tail,pinnedPlan[1].advance])"),
+    JSON.stringify([39, 34, 153]));
+// From the ceiling arrow-up cannot invent a longer value (no jam into a wrong shorter one);
+// typing 10 s fits back to the same 221 f ceiling.
+evaluate(`
+    var ceilSong={widgets:[{name:'audio',value:'ceil.mp3'}]};
+    var ceilGraph={links:{10:{origin_id:10}},getNodeById:id=>ceilSong,setDirtyCanvas(){}};
+    var ceilNode={type:'MiniMaxH3SimpleDirectorLS',graph:ceilGraph,inputs:[{name:'master_audio',link:10}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:1,take:1},clips:{
+            1:{seconds:7,link:'auto',next:'auto'},2:{seconds:9.208333,link:'auto',next:'auto'}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:2},
+        {name:'project_name',value:'P'},{name:'seam_lane',value:'chain'}],
+        _h3DirectorUI:{selected:new Set([2]),status:{},settingsKey:''}};
+    renderDirector=()=>{};
+    durationCache.set('ceil.mp3',30);
+    refreshDirector(ceilNode,true);
+    ceilNode._h3DirectorUI.seam={clips:{
+        1:{frames:175,context:0,tail:0,advance:175,measured:0,clip_status:{status:'ready',take:1}},
+        2:{frames:226,context:5,tail:0,advance:221,measured:0,anchor_trim:34,clamped:0,clip_status:{status:'empty'}}}};
+    ceilNode._h3DirectorUI.seamKey=ceilNode._h3DirectorUI.settingsKey;
+    refreshDirector(ceilNode,true);
+`);
+assert.equal(evaluate("stepClipDuration(ceilNode,2,1)"), false);
+evaluate("var cb=parseBoard(ceilNode);cb.clips['2'].seconds=10;saveBoard(ceilNode,cb);fitDurations(ceilNode,[2],false);refreshDirector(ceilNode,true);");
+assert.equal(evaluate("parseBoard(ceilNode).clips['2'].seconds"), 9.208333);
 // The panel itself: the select pins a file to the clip, UNLINK takes the clip out of the
 // seams and the assembly, RELINK returns it to the automatic newest take.
 evaluate(`
@@ -338,4 +440,57 @@ evaluate(`
 assert.equal(evaluate("gridNode._h3DirectorUI.timeline[0].advance"), 141);
 assert.equal(evaluate("stepClipDuration(gridNode,1,1)"), true);
 assert.equal(evaluate("parseBoard(gridNode).clips['1'].seconds"), 6.583333);
+// After moving the project folder, old pinned file names would keep shadowing the takes in
+// the new folder; one action drops every file pin and unlinked mark without touching the
+// clip's duration, prompt, take or seam settings.
+evaluate(`
+    var clearSong={widgets:[{name:'audio',value:'clear.mp3'}]};
+    var clearGraph={links:{8:{origin_id:8}},getNodeById:id=>clearSong,setDirtyCanvas(){}};
+    var clearNode={type:'MiniMaxH3SimpleDirectorLS',graph:clearGraph,inputs:[{name:'master_audio',link:8}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:1,take:1},clips:{
+            1:{seconds:7,file:'clip_0001_take_0001_00001-audio.mp4',link:'chain',next:'off',prompt:'keep'},
+            2:{seconds:6,unlinked:true,take:2,context:22},
+            3:{seconds:5}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:1},
+        {name:'project_name',value:'P'},{name:'seam_lane',value:'chain'}],
+        _h3DirectorUI:{selected:new Set([1]),status:{},settingsKey:''}};
+    renderDirector=()=>{};
+    durationCache.set('clear.mp3',22);
+    refreshDirector(clearNode,true);
+`);
+assert.equal(evaluate("clearFileAttachments(clearNode)"), 2);
+assert.equal(evaluate("clearFileAttachments(clearNode)"), 0);
+assert.equal(evaluate("JSON.stringify(Object.entries(parseBoard(clearNode).clips).map(([key,c])=>[key,'file' in c,'unlinked' in c,c.seconds,c.prompt??'',c.link,c.context??null]))"),
+    JSON.stringify([["1", false, false, 7, "keep", "chain", null],
+        ["2", false, false, 6, "", "auto", 22], ["3", false, false, 5, "", "auto", null],
+        ["4", false, false, 7, "", "auto", null]]));
+// A pinned file that is missing from the current clips folder (deleted, or left in the old
+// project directory) drops itself on the next folder scan; pins whose files exist and a
+// not-yet-created folder are left alone.
+evaluate(`
+    var attachSong={widgets:[{name:'audio',value:'attach.mp3'}]};
+    var attachGraph={links:{9:{origin_id:9}},getNodeById:id=>attachSong,setDirtyCanvas(){}};
+    var attachNode={type:'MiniMaxH3SimpleDirectorLS',graph:attachGraph,inputs:[{name:'master_audio',link:9}],widgets:[
+        {name:'board_data',value:JSON.stringify({version:3,default:{theme:1,prompt:'',seed:1,take:1},clips:{
+            1:{seconds:7,file:'clip_0001_take_0001_00001-audio.mp4'},
+            2:{seconds:7,file:'clip_0002_take_0001_00001-audio.mp4'},
+            3:{seconds:7,file:'gone_from_old_dir.mp4'}}})},
+        {name:'song_filename',value:''},{name:'selected_clip',value:1},
+        {name:'project_name',value:'P'},{name:'target_root',value:'video/x'}],
+        _h3DirectorUI:{selected:new Set([1]),status:{},settingsKey:''}};
+    renderDirector=()=>{};
+    durationCache.set('attach.mp3',22);
+    var attachReply={exists:true,clips_dir:'/x',subfolder:'',takes:[],files:[
+        {name:'clip_0001_take_0001_00001-audio.mp4',clip:1,take:1,created:'1'},
+        {name:'clip_0002_take_0001_00001-audio.mp4',clip:2,take:1,created:'2'}]};
+    api.fetchApi=async(url)=>({json:async()=>String(url).startsWith('/mvls_ls/clips')?attachReply:{}});
+`);
+await evaluate("fetchClipFiles(attachNode)");
+assert.equal(evaluate("JSON.stringify(Object.entries(parseBoard(attachNode).clips).map(([key,c])=>[key,c.file??null]))"),
+    JSON.stringify([["1", "clip_0001_take_0001_00001-audio.mp4"],
+        ["2", "clip_0002_take_0001_00001-audio.mp4"], ["3", null], ["4", null]]));
+evaluate("dir=parseBoard(attachNode);ensureClip(dir,3).file='also_missing.mp4';saveBoard(attachNode,dir);attachReply.exists=false;");
+await evaluate("fetchClipFiles(attachNode)");
+assert.equal(evaluate("parseBoard(attachNode).clips['3'].file"), "also_missing.mp4");
+evaluate("delete api.fetchApi;");
 console.log("Simple Director: explicit durations persist, edits shift later intervals, new clips get individual values, prompts survive, 10-second memory limit is respected. Chain lane: the clip's own interval is the claim on the run and the anchors give frames back, a settled reply carries the measured take length and pins an unrendered clip into the gap its finished successor leaves, FIT writes those lengths back, degrade with no take, 17-cycle tail snap, queue order and mutual-pin cycle, and the duration spinner walks delivered lengths (one frame on an exact cut, the next H3 value otherwise). Clip files: automatic newest-take name, pinned file, unlinked clip, and the panel select plus UNLINK/RELINK write the board fields.");

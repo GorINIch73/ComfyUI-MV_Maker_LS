@@ -271,8 +271,9 @@ explicit_board_timing(board_data, song_duration)   # = block_plan(allow_chain=Fa
 - `MiniMaxH3LsSeamTrim` (`images`, `audio`, `clip_plan`): кадр-точный крой обеих дорожек по
   абсолютным границам (`trim_window`): передний якорь и хвост за стыком.
 - `MiniMaxH3LsAssembly` — тот же манифест, что пишет CLI, прямо в графе (для отладки).
-- `GET /mvls_ls/status?project=&board=&song_seconds=&seam_lane=&width=&height=` — план по
-  клипам плюс `clip_status`; роут регистрируется при импорте.
+- `POST /mvls_ls/status` (JSON: `project`, `board`, `song_seconds`, `seam_lane`, `width`,
+  `height`) — план по клипам плюс `clip_status`; борд с промптами не влезает в строку
+  GET-запроса, поэтому передаётся телом; роут регистрируется при импорте.
 - `GET /mvls_ls/clips?project=&root=&clip=` — MP4 проекта (имя, `subfolder`, `type`, `take`,
   `size`, `mtime`); `GET /mvls_ls/take?project=&root=` — запись тейка; `POST /mvls_ls/unwatch`
   — снимает проект с наблюдения после открепления файла в борде. Роуты общие для ревьюера,
@@ -292,7 +293,7 @@ explicit_board_timing(board_data, song_duration)   # = block_plan(allow_chain=Fa
 - Кнопка `SEAMS: AUTO — ALL CLIPS` (только Chain lane): прописывает `auto` во все клипы борда,
   сохранённого эпохой дефолта `cut`.
 - Очередь: предпроверка по `error` сегментов, топологический порядок (`queueOrder`) и
-  запрет цикла взаимных якорей; статус-бейджи тянутся с `GET /mvls_ls/status`.
+  запрет цикла взаимных якорей; статус-бейджи тянутся с `POST /mvls_ls/status`.
 - Миграция `version:1|2 → 3` в `parseBoard()` (дефолты шва `auto`/`auto`, поля `pins`,
   `file`, `unlinked`).
 

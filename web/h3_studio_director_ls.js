@@ -181,6 +181,7 @@ function settledAnchors(ui) {
             // a rendered clip holds its place, so the one in front of it fills exactly what
             // lies between them and nothing behind it has to be re-rendered.
             clamped: Math.trunc(Number(step.clamped) || 0),
+            heldBy: Math.trunc(Number(step.held_by) || 0),
             // A frame-exact cut: the run covers the request and its tail is trimmed, so the
             // successor cannot copy a head anchor from it.
             exact: step.exact === true,
@@ -291,9 +292,11 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
         // keeps what fits and the tail gives frames back in whole cycles. A chained head keeps
         // the smallest legal run and an explicit `next: on` pin is never given up.
         const wantedFrames = Math.round(requestedSeconds * FPS);
-        const own = context
-            ? nearestCycle(wantedFrames)
-            : Math.min(h3FrameLength(requestedSeconds), MAX_GENERATION_FRAMES);
+        const ownCap = frames - (context ? MIN_ANCHOR_FRAMES : 0);
+        const own = Math.min(
+            context ? nearestCycle(wantedFrames) : Math.min(h3FrameLength(requestedSeconds), MAX_GENERATION_FRAMES),
+            Math.max(0, ownCap),
+        );
         let anchorTrim = 0;
         if (!exact && frames - context - tail < own) {
             const room = frames - own;
@@ -315,6 +318,7 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
         let exactCut = exact;
         let measured = 0;
         let clamped = 0;
+        let heldBy = 0;
         const settled = anchors.get(index);
         if (settled) {
             // The Director node's plan is authoritative: it knows which auto joins really
@@ -327,6 +331,7 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
             measured = settled.measured;
             anchorTrim = settled.anchorTrim;
             clamped = settled.clamped;
+            heldBy = settled.heldBy || 0;
             if (settled.advance > 0) advance = settled.advance;
             if (settled.exact !== undefined) exactCut = Boolean(settled.exact);
         }
@@ -350,6 +355,7 @@ function timelinePlan(duration, defaultSeconds, board, simple = false, ready = n
             anchorTrim,
             measured,
             clamped,
+            heldBy,
             exact: exactCut,
             dropTail,
             link,
@@ -395,6 +401,9 @@ function seamSummary(primary, segment, seam) {
     if (segment.clamped) {
         parts.push(`clip ${primary + 1}'s take pins it to ${segment.advance}f `
             + `(${segment.clamped > 0 ? "+" : ""}${segment.clamped}f off the field)`);
+    } else if (segment.heldBy) {
+        parts.push(`clip ${segment.heldBy}'s take holds its place, so this clip is fixed at `
+            + `${segment.advance}f; unlink clip ${segment.heldBy} to change this length`);
     }
     if (segment.dropTail) {
         parts.push(`frame-exact cut: trims ${segment.dropTail}f from the generated tail`);
@@ -419,7 +428,7 @@ function audioPreviewWindow(segment) {
     };
 }
 
-function seamChoice(label, allowed, current, title, pick) {
+function seamChoice(label, allowed, current, title, pick, flex = "1") {
     const select = styleInput(document.createElement("select"));
     for (const mode of allowed) {
         const option = document.createElement("option");
@@ -430,10 +439,10 @@ function seamChoice(label, allowed, current, title, pick) {
     select.value = current;
     select.title = title;
     select.addEventListener("change", () => pick(seamMode(select.value, allowed, current)));
-    return labeledInput(label, select);
+    return labeledInput(label, select, flex);
 }
 
-function seamNumber(label, current, title, snap, pick) {
+function seamNumber(label, current, title, snap, pick, flex = "1") {
     const input = styleInput(document.createElement("input"));
     input.type = "number";
     input.step = "1";
@@ -444,7 +453,7 @@ function seamNumber(label, current, title, snap, pick) {
         input.value = String(value);
         pick(value);
     });
-    return labeledInput(label, input);
+    return labeledInput(label, input, flex);
 }
 
 function seamControls(node, board, entry, primary, segment, ui) {
@@ -455,25 +464,25 @@ function seamControls(node, board, entry, primary, segment, ui) {
     return [
         seamChoice("Seam before this clip", LINK_MODES, seamMode(entry.link, LINK_MODES, DEFAULT_LINK),
             "cut: a hard montage join before this clip. chain: continue the previous clip, whose take has to be ready. auto (default): chain when that take is ready.",
-            (value) => { entry.link = value; commit(); }),
+            (value) => { entry.link = value; commit(); }, "0 1 140px"),
         seamChoice("Pin the next clip", NEXT_MODES, seamMode(entry.next, NEXT_MODES, DEFAULT_NEXT),
             "off: the next clip starts fresh. on: the next clip continues from this one, whose take has to be ready. auto (default): pin when it is ready.",
-            (value) => { entry.next = value; commit(); }),
+            (value) => { entry.next = value; commit(); }, "0 1 120px"),
         seamNumber("Head frames", Math.trunc(Number(entry.context ?? DEFAULT_HEAD_FRAMES)),
             `Frames taken over from the previous clip. H3 runs: ${CONTEXT_RUNS.join(", ")}.`,
             (value) => snapRun(value, 226 - MIN_ANCHOR_FRAMES - MIN_NEW_FRAMES),
-            (value) => { entry.context = value; commit(); }),
+            (value) => { entry.context = value; commit(); }, "0 0 92px"),
         seamNumber("Tail frames", Math.trunc(Number(entry.tail ?? DEFAULT_TAIL_FRAMES)),
             "Frames of the next clip pinned inside this one. Multiples of 17 keep both latent cuts on the H3 grid.",
             (value) => snapTail(value, 226 - DEFAULT_HEAD_FRAMES - MIN_NEW_FRAMES),
-            (value) => { entry.tail = value; commit(); }),
-        seamNumber("Anchor take (0 = newest)", Math.trunc(Number(board.pins?.[primary] ?? 0)),
+            (value) => { entry.tail = value; commit(); }, "0 0 92px"),
+        seamNumber("Anchor take", Math.trunc(Number(board.pins?.[primary] ?? 0)),
             "Which take of this clip feeds the seams. 0 lets the system match the newest valid take.",
             (value) => {
                 if (value > 0) board.pins[primary] = value;
                 else delete board.pins[primary];
                 commit();
-            }),
+            }, "0 0 92px"),
         element("div", { flex: "1 0 100%", color: "#d9e7f2", fontSize: "12px" },
             seamSummary(primary, segment, ui.seam)),
     ];
@@ -483,17 +492,22 @@ async function fetchSeamStatus(node, key = "") {
     const ui = node?._h3DirectorUI;
     if (!ui || !chainLane(node) || !api?.fetchApi) return;
     const [project, targetRoot] = JSON.parse(projectKey(node));
-    const params = new URLSearchParams({
-        project,
-        // The route plans from the files in this root; without it it falls back to the
-        // default root and mirrors takes that are not the ones this board renders.
-        target_root: targetRoot,
-        board: String(widget(node, "board_data")?.value ?? ""),
-        song_seconds: String(ui.duration || 0),
-        seam_lane: "chain",
-    });
     try {
-        const response = await api.fetchApi(`/mvls_ls/status?${params}`);
+        // The board holds every clip prompt and outgrows a GET query line, which the server
+        // rejects before the route runs; send it as a POST body so the settled plan arrives.
+        const response = await api.fetchApi("/mvls_ls/status", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                project,
+                // The route plans from the files in this root; without it it falls back to the
+                // default root and mirrors takes that are not the ones this board renders.
+                target_root: targetRoot,
+                board: String(widget(node, "board_data")?.value ?? ""),
+                song_seconds: Number(ui.duration) || 0,
+                seam_lane: "chain",
+            }),
+        });
         const data = await response.json?.();
         const reply = data && typeof data === "object" ? data : { error: "the status reply could not be read" };
         // An error carries no plan, but erasing the last settled geometry for this same board
@@ -621,9 +635,27 @@ async function fetchClipFiles(node) {
     ui.clipsDir = String(data?.clips_dir ?? "");
     ui.clipsSubfolder = String(data?.subfolder ?? "");
     ui.filesError = failure;
+    // A pin to a file that no longer exists (deleted, or left behind in the previous
+    // project folder) must not keep shadowing the takes that are on disk now: drop it and
+    // let the clip follow its newest take again. A folder that does not exist yet is not
+    // proof the file is gone, so its pins stay.
+    let detached = 0;
+    if (!failure && data && data.exists !== false && Array.isArray(data.files)) {
+        const present = new Set(data.files.map((file) => String(file?.name ?? "")));
+        const board = parseBoard(node);
+        for (const entry of Object.values(board.clips ?? {})) {
+            if (!entry || typeof entry !== "object") continue;
+            const pinned = String(entry.file ?? "").trim();
+            if (pinned && !present.has(pinned)) {
+                delete entry.file;
+                detached += 1;
+            }
+        }
+        if (detached) saveBoard(node, board);
+    }
     // A take that just finished is a new ready neighbour for the seams: re-plan from the
     // server rather than keep drawing the pre-render guess until some control is touched.
-    if (chainLane(node) && filesSignature(ui.files) !== before) refreshDirector(node, true);
+    if (detached || (chainLane(node) && filesSignature(ui.files) !== before)) refreshDirector(node, true);
     else renderDirector(node);
 }
 
@@ -645,7 +677,10 @@ function clipFileLink(entry, files, primary) {
 function clipFileControls(node, board, entry, primary, ui) {
     const commit = () => {
         saveBoard(node, board);
-        renderDirector(node, true);
+        // Re-read the plan right away: an unlink/relink changes which take pins this clip
+        // and its neighbours, and the arrows must not keep refusing against the old status.
+        if (songFilename(node)) refreshDirector(node, true);
+        else renderDirector(node, true);
     };
     const link = clipFileLink(entry, ui.files, primary);
     const panel = element("div", {
@@ -882,8 +917,9 @@ function button(text, click) {
     return item;
 }
 
-function labeledInput(labelText, input) {
-    const wrap = element("label", { display: "flex", flexDirection: "column", gap: "3px", flex: "1" });
+function labeledInput(labelText, input, flex = "1") {
+    const wrap = element("label", { display: "flex", flexDirection: "column", gap: "3px", flex });
+    wrap.style.minWidth = "0";
     wrap.append(element("span", { color: "#bbb", fontSize: "11px" }, labelText), input);
     return wrap;
 }
@@ -892,6 +928,7 @@ function styleInput(input) {
     Object.assign(input.style, {
         boxSizing: "border-box",
         width: "100%",
+        minWidth: "0",
         border: "1px solid #555",
         borderRadius: "4px",
         background: "#181818",
@@ -1159,6 +1196,63 @@ function fitDurations(node, indexes = null, fromServer = true) {
     return { fitted: targets.length, changed };
 }
 
+// Why the duration field cannot change this clip: either its own take is rendered (the
+// file's length outranks the board) or the next clip's finished take holds the gap, so the
+// planner clamps this clip to it no matter what length is requested. Stepping or typing
+// against such a pin only produces a number the server immediately overrides.
+function durationLockReason(ui, index) {
+    const segment = ui?.timeline?.[index - 1];
+    if (!segment) return "";
+    if (Number(segment.measured) > 0) {
+        return `Clip ${index} has a rendered take (${Number(segment.measured)}f). UNLINK it to change its duration.`;
+    }
+    if (Number(segment.heldBy) > 0) {
+        return `Clip ${index} is pinned to the gap before rendered clip ${segment.heldBy}`
+            + ` (${Number(segment.advance)}f, ${(Number(segment.advance) / FPS).toFixed(3)}s).`
+            + ` UNLINK clip ${segment.heldBy} to change this length.`;
+    }
+    return "";
+}
+
+function showDurationNotice(node, text) {
+    const ui = node?._h3DirectorUI;
+    if (ui?.status) ui.status.textContent = text;
+}
+
+function durationText(seconds) {
+    return String(Math.round(Number(seconds) * 1e6) / 1e6);
+}
+
+function ensureDurationStyle() {
+    if (typeof document === "undefined" || !document.head
+        || document.getElementById("h3-ls-duration-style")) return;
+    const style = document.createElement("style");
+    style.id = "h3-ls-duration-style";
+    style.textContent = ".h3-ls-duration::-webkit-inner-spin-button,"
+        + " .h3-ls-duration::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }"
+        + " .h3-ls-duration { -moz-appearance: textfield; appearance: textfield; }";
+    document.head.appendChild(style);
+}
+
+// Explicit step buttons replace the browser's native number spinner: the spinner's own
+// 1/24 step first snapped a rounded field value (7.791667) to its grid and swallowed the
+// click in one direction. These buttons (and ArrowUp/ArrowDown in the field) always call
+// stepClipDuration, so every click lands on the next delivered length.
+function durationStepButtons(node, index) {
+    const make = (label, direction, title) => {
+        const item = button(label, () => stepClipDuration(node, index, direction), title);
+        item.style.flex = "0 0 auto";
+        item.style.padding = "5px 7px";
+        item.style.fontWeight = "700";
+        item.style.lineHeight = "1";
+        return item;
+    };
+    return [
+        make("▼", -1, "Next shorter duration the cut delivers (ArrowDown in the field works too)."),
+        make("▲", 1, "Next longer duration the cut delivers (ArrowUp in the field works too)."),
+    ];
+}
+
 // One click of the duration field's spinner should land on the next length the cut can
 // actually deliver, not add 0.01 s that the fit then throws away. Exact cuts step by one
 // frame; grid clips step to the next/previous delivered advance.
@@ -1178,6 +1272,11 @@ function stepClipDuration(node, index, direction) {
     const savedSeconds = Number(ensureClip(savedBoard, index).seconds) || clipSeconds;
     const current = ui.timeline?.[index - 1] ?? probeAt(savedSeconds);
     if (!current) return false;
+    const lock = durationLockReason(ui, index);
+    if (lock) {
+        showDurationNotice(node, lock);
+        return false;
+    }
     const delivered = Math.max(0, Math.trunc(current.advance));
     const startSeconds = delivered / FPS;
     let target = null;
@@ -1209,7 +1308,16 @@ function stepClipDuration(node, index, direction) {
             }
         }
     }
-    if (target === null) return false;
+    if (target === null) {
+        showDurationNotice(node, direction > 0
+            ? `Clip ${index} is already at the longest cut one H3 run delivers (${delivered}f,`
+                + ` ${(delivered / FPS).toFixed(3)}s)`
+                + (Number(current.context) > 0
+                    ? `; set Seam before this clip to cut to free its ${current.context}f head anchor.`
+                    : `; the ${MAX_GENERATION_FRAMES}-frame cap leaves no longer run — split the clip.`)
+            : `Clip ${index} is already at the shortest H3 run (${delivered}f).`);
+        return false;
+    }
     const board = parseBoard(node);
     ensureClip(board, index).seconds =
         Math.max(0.25, Math.min(maxSeconds, Math.round(target * 1e6) / 1e6));
@@ -1248,6 +1356,32 @@ function setAllSeamsAuto(node) {
         graph?.afterChange?.();
     }
     renderDirector(node, true);
+}
+
+// Changing the project directory keeps old pinned file names in the board, and a pin to a
+// file that only existed in the previous folder keeps hiding the takes rendered in the new
+// one. Clearing every attachment returns all clips to the automatic newest-take lookup.
+function clearFileAttachments(node) {
+    const board = parseBoard(node);
+    let changed = 0;
+    for (const entry of Object.values(board.clips ?? {})) {
+        if (!entry || typeof entry !== "object") continue;
+        if ("file" in entry || "unlinked" in entry) {
+            delete entry.file;
+            delete entry.unlinked;
+            changed += 1;
+        }
+    }
+    if (!changed) return 0;
+    const graph = node.graph ?? app.graph;
+    graph?.beforeChange?.();
+    try {
+        saveBoard(node, board);
+    } finally {
+        graph?.afterChange?.();
+    }
+    refreshDirector(node, true);
+    return changed;
 }
 
 function buildDirectorUI(node) {
@@ -1338,6 +1472,9 @@ function buildDirectorUI(node) {
         + " the anchors the run can carry, and the measured length of a take that is already rendered or attached. Run it"
         + " after setting durations by ear, before the first render — then re-rendering a clip between finished neighbours"
         + " cannot move the clips after it.";
+    const clearFilesButton = button("CLEAR FILE ATTACHMENTS", () => clearFileAttachments(node));
+    clearFilesButton.title = "Remove every pinned file and unlinked mark from the board, so each clip"
+        + " follows the newest rendered take in the current project folder again.";
     controls.append(
         multiButton,
         button("Select all clips", () => {
@@ -1354,6 +1491,7 @@ function buildDirectorUI(node) {
         newAllSeedsButton,
         seamAutoButton,
         fitDurationsButton,
+        clearFilesButton,
         queueSelectedButton,
         queueAllButton,
     );
@@ -1792,39 +1930,36 @@ function renderDirector(node, force = false) {
         saveBoard(node, board);
         renderDirector(node, true);
     });
-    const secondsWrap = element("div", { display: "flex", gap: "5px", alignItems: "flex-end" });
+    ensureDurationStyle();
+    const secondsWrap = element("div", { display: "flex", gap: "5px", alignItems: "center", width: "100%" });
     const secondsInput = styleInput(document.createElement("input"));
     secondsInput.type = "number";
+    secondsInput.step = "any";
     secondsInput.min = "0.25";
     secondsInput.max = isSimpleDirector(node) ? "10" : "60";
-    // One frame per arrow/spinner click; the handler below turns that into the next/previous
-    // value the cut can really deliver, so clicking up/down walks the usable lengths.
-    secondsInput.step = String(1 / FPS);
-    secondsInput.value = String(requestedClipSeconds(board, primary, clipSeconds));
+    secondsInput.className = "h3-ls-duration";
+    secondsInput.style.flex = "1 1 70px";
+    secondsInput.style.minWidth = "0";
+    secondsInput.value = durationText(requestedClipSeconds(board, primary, clipSeconds));
     node._h3DirectorUI.secondsInput = secondsInput;
-    node._h3DirectorUI.secondsLast = Number(secondsInput.value);
     secondsInput.title = "Duration for this clip. The field rewrites itself to the exact length the cut delivers: the"
         + " nearest legal H3 run, the anchors the run can carry, and the measured length once a take exists."
-        + " Up/down walk the delivered lengths. For a frame-exact length, set this clip's Pin the next clip to off"
-        + " and the next clip's Seam before to cut: the run then covers the request and its tail is trimmed"
-        + " (1/24 s steps).";
+        + " ▲▼ buttons and Up/down arrows walk the delivered lengths. For a frame-exact length, set this clip's"
+        + " Pin the next clip to off and the next clip's Seam before to cut: the run then covers the request and"
+        + " its tail is trimmed (1/24 s steps).";
     secondsInput.addEventListener("keydown", (event) => {
         if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
         event.preventDefault();
         stepClipDuration(node, primary, event.key === "ArrowUp" ? 1 : -1);
     });
     secondsInput.addEventListener("change", () => {
-        // A spinner click (or wheel) moves the field by exactly one step from the value it
-        // showed; treat that as "next/previous deliverable", not as a new manual request.
-        const previous = Number(node._h3DirectorUI.secondsLast);
-        const raw = Number(secondsInput.value);
-        if (Number.isFinite(previous) && Number.isFinite(raw)
-            && Math.abs(Math.abs(raw - previous) - 1 / FPS) <= 1e-4) {
-            if (!stepClipDuration(node, primary, raw > previous ? 1 : -1)) {
-                secondsInput.value = String(previous);
-            }
+        const lock = durationLockReason(node._h3DirectorUI, primary);
+        if (lock) {
+            secondsInput.value = durationText(requestedClipSeconds(parseBoard(node), primary, clipSeconds));
+            showDurationNotice(node, lock);
             return;
         }
+        const raw = Number(secondsInput.value);
         entry.seconds = Math.max(0.25, Math.min(isSimpleDirector(node) ? 10 : 60, raw || clipSeconds));
         saveBoard(node, board);
         // Straight back into the same field: what the board holds is then the number that
@@ -1840,13 +1975,14 @@ function renderDirector(node, force = false) {
         refreshDirector(node, true);
     });
     useGlobalButton.title = `Remove this override and follow the global ${clipSeconds.toFixed(2)}s target.`;
-    secondsWrap.append(secondsInput);
+    const [stepDownButton, stepUpButton] = durationStepButtons(node, primary);
+    secondsWrap.append(stepDownButton, secondsInput, stepUpButton);
     if (!isSimpleDirector(node)) secondsWrap.append(useGlobalButton);
     row.append(
-        labeledInput("Theme (applies to selected clips)", themeSelect),
-        labeledInput("Target seconds (this clip)", secondsWrap),
-        labeledInput("Seed", seedInput),
-        labeledInput("Take", takeInput),
+        labeledInput("Theme (applies to selected clips)", themeSelect, "1 1 180px"),
+        labeledInput("Target seconds (this clip)", secondsWrap, "2 1 230px"),
+        labeledInput("Seed", seedInput, "2 1 220px"),
+        labeledInput("Take", takeInput, "0 0 78px"),
     );
     if (chainLane(node)) row.append(...seamControls(node, board, entry, primary, segment, ui));
     const prompt = styleInput(document.createElement("textarea"));

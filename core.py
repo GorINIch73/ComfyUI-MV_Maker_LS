@@ -240,6 +240,7 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
     plan = {}
     out_start = 0
     block = 1
+    song_frames = float(song_duration) * 24.0
     for index in range(1, 10000):
         entry = clips.get(str(index), {})
         if "seconds" not in entry:
@@ -333,6 +334,11 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
         if not exact:
             own = (nearest_cycle(wanted_frames) if head
                    else min(h3_frame_length(requested_seconds), MAX_GENERATION_FRAMES))
+            # A request past one run's ceiling still has to plan the longest clip the grid
+            # allows: without the cap an oversized `nearest_cycle` makes `room` negative and
+            # skips the trim, dropping the clip back to its fuller head instead of its max.
+            own_cap = frames - (MIN_ANCHOR_FRAMES if head else 0)
+            own = min(own, max(0, own_cap))
             if frames - head - tail < own:
                 room = frames - own
                 if room >= (MIN_ANCHOR_FRAMES if head else 0):
@@ -351,14 +357,37 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
         # a clip between rendered neighbours cannot move either of them, and only clips with
         # nothing rendered on either side are free to be resized.
         clamped = 0
+        held_by = 0
         follower = (starts or {}).get(index + 1)
         if follower and measured_frames == 0 and index not in ready:
+            held_by = int(index + 1)
             gap = int(follower.get("start_frame", 0)) + int(follower.get("context", 0)) - out_start
             planned = frames - head - tail
             if gap > 0 and gap != planned:
                 frames, head, tail = anchors_for_cut(index, head_wanted, tail_wanted, gap)
                 clamped = gap - planned
                 anchor_trim = max(0, head_wanted + tail_wanted - head - tail)
+
+        # The context node cannot encode audio past the end of the master song, so an
+        # unrendered clip that would spill past the song end is sized to the largest legal
+        # H3 run that fits between its start on the timeline and the end of the song.
+        clip_start = out_start - head
+        song_trimmed = False
+        song_trim = 0
+        if (measured_frames == 0 and index not in ready and not held_by
+                and clip_start + frames > song_frames + 1e-6):
+            available = int(math.floor(song_frames - clip_start + 1e-6))
+            fit = 5 + ((available - 5) // TAIL_CYCLE) * TAIL_CYCLE if available >= 5 else 0
+            fit = min(fit, MAX_GENERATION_FRAMES)
+            needed = head + tail + (MIN_NEW_FRAMES if head or tail else 0)
+            if fit < needed:
+                raise ValueError(
+                    f"clip {index} starts at {clip_start / 24.0:.3f}s into the song, leaving "
+                    f"{max(0, available)} frames before the song ends: not enough for a legal "
+                    "H3 run with its anchors")
+            song_trim = frames - fit
+            frames = fit
+            song_trimmed = True
 
         if head == 0 and index > 1:
             block += 1
@@ -391,17 +420,21 @@ def block_plan(board_data: str, song_duration: float, allow_chain: bool = False,
             # Frames the requested interval could not be delivered: grid rounding plus, when
             # `capped` is non-zero, the 226-frame ceiling on one H3 generation.
             "short_by": max(0, int(round(requested_seconds * 24.0)) - advance),
-            "capped": uncapped - frames,
+            "capped": max(0, uncapped - frames - song_trim),
             # Frames the two anchors gave back so the clip could keep its interval, the frames
             # the rendered file was measured to contribute (0 = nothing measured yet), and how
             # much the gap between finished neighbours moved the clip off its own length.
             "anchor_trim": anchor_trim,
+            "song_trim": song_trim,
             "measured": measured_frames,
             "clamped": clamped,
+            # Successor whose recorded place pins this unrendered clip to the gap, even when
+            # the requested length already equals it (clamped == 0 then).
+            "held_by": held_by,
         }
         entry.update({"seconds": advance / 24.0, "link": link, "next": next_mode,
                       "context": head, "tail": tail, "block": block})
-        if start_frame + frames >= song_duration * 24:
+        if song_trimmed or start_frame + frames >= song_frames:
             break
         out_start += advance
     else:
@@ -426,10 +459,18 @@ def plan_notes(plan: dict[int, dict]) -> list[str]:
     exact_hint = False
     for clip in sorted(plan):
         step = plan[clip]
+        if int(step.get("song_trim", 0) or 0):
+            notes.append(f"clip {clip}: shortened {int(step['song_trim'])}f to fit before "
+                         "the song ends")
         short = int(step.get("short_by", 0) or 0)
         if short > 0:
             asked = (int(step["advance"]) + short) / 24.0
-            reason = "one 226f run cannot carry both" if step.get("capped") else "H3 grid rounding"
+            if step.get("song_trim"):
+                reason = "the song ends before the clip's run"
+            elif step.get("capped"):
+                reason = "one 226f run cannot carry both"
+            else:
+                reason = "H3 grid rounding"
             notes.append(f"clip {clip}: {step['advance'] / 24.0:.3f}s in the cut of the "
                          f"{asked:.3f}s asked ({reason})")
             exact_hint = exact_hint or not step.get("exact")

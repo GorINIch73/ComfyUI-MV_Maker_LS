@@ -10,7 +10,7 @@ import core  # noqa: E402
 import seams  # noqa: E402
 
 
-def plan(clips, song=11.5, ready=(), measured=None):
+def plan(clips, song=307 / 24, ready=(), measured=None):
     board = {"version": 3, "default": {"theme": 1, "prompt": "", "seed": 1, "take": 1},
              "clips": clips}
     return core.block_plan(json.dumps(board), song, allow_chain=True, ready=set(ready),
@@ -49,7 +49,7 @@ class ExactCutTests(unittest.TestCase):
         steps = plan({
             "1": {"seconds": 6.2, "link": "cut", "next": "auto"},
             "2": {"seconds": 6.2, "link": "auto", "next": "off"},
-        })
+        }, song=282 / 24)
         first = steps[1]
         self.assertFalse(first["exact"])
         self.assertEqual(first["advance"], 141)         # nearest H3 run, the old behaviour
@@ -59,7 +59,7 @@ class ExactCutTests(unittest.TestCase):
         steps = plan({
             "1": {"seconds": 5, "link": "cut", "next": "off"},
             "2": {"seconds": 6.2, "link": "auto", "next": "off"},
-        }, ready={1})
+        }, ready={1}, song=277 / 24)
         second = steps[2]
         self.assertTrue(second["exact"])
         self.assertEqual(second["context"], 39)
@@ -76,7 +76,7 @@ class ExactCutTests(unittest.TestCase):
         grid = core.plan_notes(plan({
             "1": {"seconds": 6.2, "link": "cut", "next": "auto"},
             "2": {"seconds": 6.2, "link": "auto", "next": "off"},
-        }))
+        }, song=282 / 24))
         self.assertTrue(any("H3 grid rounding" in note for note in grid))
         self.assertTrue(any("frame-exact trim" in note for note in grid))
         hand = {

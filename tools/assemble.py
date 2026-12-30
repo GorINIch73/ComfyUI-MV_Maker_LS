@@ -83,7 +83,7 @@ def main(argv=None) -> int:
     ready = seams.board_ready(links, records, dirs["clips"])
     # Every finished file's real contribution to the cut: the parts are placed on the song at
     # the frames the footage actually carries, the same numbers the Director plans with.
-    contributions = seams.measured_contributions(dirs["clips"], records, links, ready)
+    contributions = seams.measured_contributions(dirs["clips"], records, links, ready, pins=pins)
     starts = seams.recorded_placements(records, ready, pins, links)
     exact_takes = seams.exact_takes(records, ready, pins=pins, links=links)
 
@@ -115,7 +115,8 @@ def main(argv=None) -> int:
         raise SystemExit(str(error))
 
     for part in parts:
-        part["mp4"] = seams.resolve_clip_mp4(dirs["clips"], part["clip"], part["take"], part["mp4"])
+        part["mp4"] = seams.resolve_clip_mp4(dirs["clips"], part["clip"], part["take"],
+                                             part["mp4"], part.get("version", 0))
         if not Path(part["mp4"]).is_file():
             raise SystemExit(f"clip {part['clip']} take {part['take']} has no MP4 in {dirs['clips']}")
 

@@ -36,7 +36,7 @@ class GenerationTests(unittest.TestCase):
             core.explicit_board_timing(json.dumps({"clips": {"1": {"seconds": 6}}}), 12)
 
     def test_selected_clip_and_lazy_bank_routing(self):
-        audio = {"waveform": types.SimpleNamespace(shape=(1, 2, 288000), ndim=3), "sample_rate": 24000}
+        audio = {"waveform": types.SimpleNamespace(shape=(1, 2, 333000), ndim=3), "sample_rate": 24000}
         board = json.dumps({"default": {"theme": 1}, "clips": {
             "1": {"seconds": 6, "theme": 1, "prompt": "first", "seed": 11, "take": 2},
             "2": {"seconds": 8, "theme": 2, "prompt": "second", "seed": 22, "take": 3}}})
@@ -178,7 +178,7 @@ class GenerationTests(unittest.TestCase):
     def test_board_v1_plans_like_upstream_and_normalizes_to_v2(self):
         v1 = json.dumps({"version": 1, "default": {"theme": 1},
                          "clips": {"1": {"seconds": 6}, "2": {"seconds": 8}}})
-        normalized, frames = core.explicit_board_timing(v1, 12)
+        normalized, frames = core.explicit_board_timing(v1, 333 / 24)
         self.assertEqual(frames, {1: 141, 2: 192})
         board = json.loads(normalized)
         self.assertEqual(board["version"], core.BOARD_VERSION)
@@ -198,13 +198,13 @@ class GenerationTests(unittest.TestCase):
         # hold the smallest legal run at all is refused.
         _, squeezed = core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
                                                            "2": {"seconds": 0.25, "link": "chain"}}}),
-                                      9.5, allow_chain=True, ready={1})
+                                      243 / 24, allow_chain=True, ready={1})
         self.assertEqual((squeezed[2]["context"], squeezed[2]["advance"]), (22, 17))
         with self.assertRaisesRegex(ValueError, "no room"):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
                                                  "2": {"seconds": 0.25, "link": "chain",
                                                        "context": 5}}}),
-                            9.5, allow_chain=True, ready={1})
+                            243 / 24, allow_chain=True, ready={1})
         _, normalized_blocks = core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
                                                                     "2": {"seconds": 9.4, "block": 5}}}), 18.0)
         self.assertEqual(normalized_blocks[2]["block"], 2)
@@ -212,9 +212,22 @@ class GenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Chain workflow lane"):
             nodes.MiniMaxH3SimpleDirectorLS()._plan(audio, chained, 1)
 
+    def test_last_unrendered_clip_is_trimmed_to_fit_before_the_song_ends(self):
+        board = json.dumps({"clips": {
+            "1": {"seconds": 5.0},
+            "2": {"seconds": 3.75, "link": "auto"},
+            "3": {"seconds": 3.0}}})
+        _, plan = core.block_plan(board, 8.5, allow_chain=True, ready={1})
+        self.assertEqual(sorted(plan), [1, 2])
+        step = plan[2]
+        self.assertEqual((step["context"], step["tail"]), (39, 0))
+        self.assertEqual(step["frames"], 107)
+        self.assertEqual(step["advance"], 68)
+        self.assertLessEqual(step["start_frame"] + step["frames"], 8.5 * 24)
+
     def test_seams_default_to_auto_on_both_sides(self):
         board = json.dumps({"clips": {str(index): {"seconds": 6.0} for index in range(1, 4)}})
-        _, plan = core.block_plan(board, 16.0, allow_chain=True, ready={1, 2, 3})
+        _, plan = core.block_plan(board, 413 / 24, allow_chain=True, ready={1, 2, 3})
         self.assertEqual([step["link"] for step in plan.values()], ["auto"] * 3)
         self.assertEqual([step["next"] for step in plan.values()], ["auto"] * 3)
         self.assertEqual([step["context"] for step in plan.values()], [0, 39, 39])
@@ -222,12 +235,12 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual([step["advance"] for step in plan.values()], [141, 136, 136])
         self.assertEqual([step["block"] for step in plan.values()], [1, 1, 1])
         # Nothing rendered yet: auto degrades every join, which is the upstream timing.
-        _, fresh = core.block_plan(board, 16.0, allow_chain=True, ready=set())
+        _, fresh = core.block_plan(board, 423 / 24, allow_chain=True, ready=set())
         self.assertEqual([step["context"] for step in fresh.values()], [0, 0, 0])
         self.assertEqual([step["advance"] for step in fresh.values()], [141, 141, 141])
         self.assertEqual([step["block"] for step in fresh.values()], [1, 2, 3])
         # The generation-only lane ignores auto, but still refuses an explicit anchor.
-        _, simple = core.block_plan(board, 16.0)
+        _, simple = core.block_plan(board, 423 / 24)
         self.assertEqual([step["advance"] for step in simple.values()], [141, 141, 141])
         with self.assertRaisesRegex(ValueError, "Chain workflow lane"):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4},
@@ -250,6 +263,22 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual([step["out_start_frame"] for step in steps], [0, 226, 447])
         self.assertEqual([step["block"] for step in steps], [1, 1, 2])
         self.assertEqual(sum(step["advance"] for step in steps), 673)
+
+    def test_finished_successor_holds_an_unrendered_clip_length_even_at_the_gap(self):
+        # The gap of the recorded successor (289 + 39 - 175 = 153 f) pins clip 2 both when
+        # the request happens to equal it (clamped == 0) and when it asks for another length.
+        board = json.dumps({"clips": {"1": {"seconds": 7.291667},
+                                      "2": {"seconds": 6.375, "link": "auto", "next": "auto"},
+                                      "3": {"seconds": 7.083333, "link": "auto", "next": "auto"}}})
+        starts = {3: {"start_frame": 289, "context": 39, "advance": 170}}
+        _, plan = core.block_plan(board, 20.0, allow_chain=True, ready={1, 3}, starts=starts)
+        self.assertEqual((plan[2]["advance"], plan[2]["clamped"], plan[2]["held_by"]), (153, 0, 3))
+        other = json.loads(board)
+        other["clips"]["2"]["seconds"] = 7.083333
+        _, clamped = core.block_plan(json.dumps(other), 20.0, allow_chain=True,
+                                     ready={1, 3}, starts=starts)
+        self.assertEqual((clamped[2]["advance"], clamped[2]["clamped"], clamped[2]["held_by"]),
+                         (153, -17, 3))
 
     def test_repaired_clip_is_clamped_between_both_neighbours(self):
         board = json.dumps({"clips": {"1": {"seconds": 9.4},
@@ -277,6 +306,28 @@ class GenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "next must be one of"):
             core.block_plan(json.dumps({"clips": {"1": {"seconds": 9.4, "next": "yes"}}}), 18.0, allow_chain=True)
 
+    def test_long_request_keeps_the_maximum_delivery(self):
+        # Typing past one run's ceiling must not shake the anchors loose: a chained clip keeps
+        # its smallest legal head and plays the longest interval one 226-frame run allows (221f),
+        # instead of `nearest_cycle` overshooting the cap and dropping back to a fuller head.
+        board = json.dumps({"clips": {"1": {"seconds": 7.0},
+                                      "2": {"seconds": 10.0, "link": "chain"}}})
+        _, plan = core.block_plan(board, 396 / 24, allow_chain=True, ready={1})
+        self.assertEqual((plan[2]["context"], plan[2]["tail"], plan[2]["advance"]), (5, 0, 221))
+        self.assertEqual(plan[2]["anchor_trim"], 34)
+        _, near_ceiling = core.block_plan(json.dumps({"clips": {"1": {"seconds": 7.0},
+                                                              "2": {"seconds": 9.9, "link": "chain"}}}),
+                                          396 / 24, allow_chain=True, ready={1})
+        self.assertEqual(near_ceiling[2]["advance"], 221)
+        # An explicit `next: on` keeps its pinned tail and the existing rule that a join the
+        # board demanded is not traded away for the clip's interval.
+        pinned = json.dumps({"clips": {"1": {"seconds": 7.0},
+                                       "2": {"seconds": 10.0, "link": "chain", "next": "on"},
+                                       "3": {"seconds": 7.0}}})
+        _, pin_plan = core.block_plan(pinned, 20.0, allow_chain=True, ready={1, 3})
+        self.assertEqual((pin_plan[2]["context"], pin_plan[2]["tail"], pin_plan[2]["advance"]),
+                         (39, 34, 153))
+
     def test_two_sided_anchor_wants_give_way_to_the_clips_interval(self):
         # Both anchors ask for far more than one generation can carry. They are wants: the tail
         # goes first, the head keeps the smallest legal run, and the clip keeps its interval
@@ -285,7 +336,7 @@ class GenerationTests(unittest.TestCase):
                                       "2": {"seconds": 9.4, "link": "chain", "next": "on",
                                             "context": 1000, "tail": 1000},
                                       "3": {"seconds": 9.4}}})
-        _, plan = core.block_plan(board, 16.0, allow_chain=True, ready={1, 2, 3})
+        _, plan = core.block_plan(board, 413 / 24, allow_chain=True, ready={1, 2, 3})
         self.assertEqual((plan[2]["context"], plan[2]["tail"]), (5, 0))
         self.assertEqual(plan[2]["advance"], 221)
         self.assertEqual(plan[2]["anchor_trim"], 204)
@@ -334,6 +385,146 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(seams.clip_status(2, step, records, 1088, 1920)["status"], "empty")
             (dirs["takes"] / "clip_0004_take_0001.json").write_text("{broken", encoding="utf-8")
             self.assertEqual(len(seams.read_takes(dirs["takes"])), 2)
+
+    def test_clip_versions_keep_every_latent_and_take_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = seams.project_dirs(tmp, "Proj")
+            dirs["clips"].mkdir(parents=True)
+            step = {"frames": 226, "start_frame": 0, "context": 0, "tail": 0}
+            self.assertEqual(seams.next_clip_version(dirs["clips"], 1, 1), 1)
+            for version, created in ((1, "2026-12-01T10:00:00"), (2, "2026-12-01T11:00:00")):
+                stem = seams.take_stem(1, 1, version)
+                (dirs["clips"] / f"{stem}-audio.mp4").write_bytes(b"v")
+                seams.write_take(dirs["takes"], seams.make_take_record(
+                    1, 1, step, 1088, 1920, f"latent_{version}.pt",
+                    (dirs["clips"] / stem).as_posix(), "", created, version=version))
+            self.assertEqual(seams.next_clip_version(dirs["clips"], 1, 1), 3)
+            self.assertEqual(sorted(path.name for path in dirs["takes"].glob("*.json")),
+                             ["clip_0001_take_0001_00001.json", "clip_0001_take_0001_00002.json"])
+            records = seams.read_takes(dirs["takes"])
+            latest = seams.clip_status(1, step, records, 1088, 1920)
+            self.assertEqual((latest["take"], latest["version"], latest["latent"]),
+                             (1, 2, "latent_2.pt"))
+            older = seams.clip_status(
+                1, step, records, 1088, 1920,
+                link={"file": "clip_0001_take_0001_00001-audio.mp4"}, clips_dir=dirs["clips"])
+            self.assertEqual((older["take"], older["version"], older["latent"]),
+                             (1, 1, "latent_1.pt"))
+            self.assertEqual(seams.resolve_clip_mp4(dirs["clips"], 1, 1, version=1),
+                             str(dirs["clips"] / "clip_0001_take_0001_00001-audio.mp4"))
+            self.assertEqual(seams.resolve_clip_mp4(dirs["clips"], 1, 1, version=2),
+                             str(dirs["clips"] / "clip_0001_take_0001_00002-audio.mp4"))
+            # Reverting to the older file feeds the next clip that version's latent.
+            plan = {1: step, 2: {"frames": 226, "start_frame": 192, "context": 39, "tail": 0}}
+            statuses = seams.build_statuses(
+                plan, records, 1088, 1920,
+                links={1: {"file": "clip_0001_take_0001_00001-audio.mp4"}}, clips_dir=dirs["clips"])
+            anchors = seams.anchor_paths(statuses, plan, 2)
+            self.assertEqual(anchors["prev_latent"], "latent_1.pt")
+            self.assertEqual(anchors["prev_mp4"],
+                             str(dirs["clips"] / "clip_0001_take_0001_00001-audio.mp4"))
+
+    def test_latent_save_follows_the_next_clip_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = seams.project_dirs(tmp, "Proj", "video/x")
+            dirs["clips"].mkdir(parents=True)
+            (dirs["clips"] / "clip_0002_take_0003_00001-audio.mp4").write_bytes(b"v")
+
+            class Tensor:
+                shape = (1, 128, 12, 68, 120)
+
+                def detach(self):
+                    return self
+
+                def cpu(self):
+                    return self
+
+                def clone(self):
+                    return self
+
+            torch = types.ModuleType("torch")
+            torch.save = lambda payload, path: Path(path).write_bytes(b"latent")
+            step = {"frames": 226, "start_frame": 0, "context": 0, "tail": 0, "advance": 226}
+            plan = {"project": "Proj", "target_root": "video/x", "step": step,
+                    "clip": 2, "take": 3, "width": 1088, "height": 1920, "fps": 24,
+                    "prompt": ""}
+            latent = {"samples": (Tensor(), Tensor())}
+            with patch.dict(sys.modules, {"torch": torch}), \
+                    patch.object(nodes.folder_paths, "get_output_directory",
+                                 return_value=tmp, create=True):
+                result = nodes.MiniMaxH3LsClipLatentSave().save(plan, latent)
+            self.assertEqual(Path(result[1]).name, "clip_0002_take_0003_00002.pt")
+            record = seams.read_takes(dirs["takes"])[0]
+            self.assertEqual((record["version"], Path(record["latent"]).name,
+                              Path(record["mp4"]).name),
+                             (2, "clip_0002_take_0003_00002.pt",
+                              "clip_0002_take_0003_00002"))
+            self.assertTrue((dirs["takes"] / "clip_0002_take_0003_00002.json").is_file())
+
+    def test_seam_latents_load_the_anchored_version_file(self):
+        plan = {"clip": 2, "project": "Proj", "target_root": seams.OUTPUT_ROOT,
+                "step": {"context": 39, "tail": 0, "frames": 226, "start_frame": 192},
+                "neighbours": {"1": {"frames": 226, "tail": 34}},
+                "anchor_takes": {1: 1},
+                "anchors": {"prev_latent": "/proj/latents/clip_0001_take_0001_00001.pt",
+                            "next_latent": ""}}
+        calls = []
+
+        def load_latent(clip_plan, clip, take, path=None):
+            calls.append((clip, take, path))
+            return "old-take-latent"
+
+        with patch.object(nodes, "_load_saved_latent", load_latent), \
+                patch.object(nodes, "_cropped_latent", lambda latent, steps: latent):
+            result = nodes.MiniMaxH3LsSeamLatents().load(plan)
+        self.assertEqual(result[0], "old-take-latent")
+        self.assertEqual(calls, [(1, 1, "/proj/latents/clip_0001_take_0001_00001.pt")])
+
+    def test_seam_latents_fall_back_to_clip_frames_when_latent_missing(self):
+        plan = {"clip": 2, "project": "Proj", "target_root": seams.OUTPUT_ROOT,
+                "step": {"context": 39, "tail": 0, "frames": 226, "start_frame": 192},
+                "neighbours": {"1": {"frames": 226, "tail": 34}},
+                "anchor_takes": {1: 1},
+                "anchors": {"prev_latent": "/proj/latents/gone.pt",
+                            "prev_mp4": "/proj/clips/clip_0001_take_0001_00001-audio.mp4",
+                            "next_latent": "", "next_mp4": ""}}
+        calls = []
+
+        def frames_latent(clip_plan, clip, step, mp4, vae, successor=None, from_end=True):
+            calls.append((clip, mp4, vae, from_end))
+            return "frames-latent"
+
+        with patch.object(nodes, "_load_saved_latent", side_effect=FileNotFoundError("missing")), \
+                patch.object(nodes, "_frames_anchor_latent", frames_latent):
+            result = nodes.MiniMaxH3LsSeamLatents().load(plan, vae="video-vae")
+        self.assertEqual(result[0], "frames-latent")
+        self.assertEqual(calls, [(1, "/proj/clips/clip_0001_take_0001_00001-audio.mp4",
+                                  "video-vae", True)])
+
+    def test_missing_latent_fallback_encodes_clip_frames_on_the_phase_grid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "clip.mp4"
+            clip.write_bytes(b"v")
+            plan = {"project": "Proj", "target_root": seams.OUTPUT_ROOT,
+                    "width": 64, "height": 48}
+            step = {"context": 39, "tail": 0, "frames": 226, "start_frame": 0}
+            calls = []
+
+            class Video:
+                shape = (1, 128, 12, 4, 32)
+
+            def decode(path, count, width, height, from_end=True):
+                calls.append((Path(path).name, count, width, height, from_end))
+                return "frames"
+
+            with patch.object(nodes, "_decode_clip_frames", decode), \
+                    patch.object(nodes, "_resolve_video_vae", lambda vae: vae or "auto-vae"), \
+                    patch.object(nodes, "_encode_frames",
+                                 lambda vae, frames: Video() if vae in ("vae", "auto-vae") else None), \
+                    patch.object(nodes, "_joint_av_latent", lambda video: "latent"):
+                result = nodes._frames_anchor_latent(plan, 1, step, clip, None, from_end=True)
+        self.assertEqual(result, "latent")
+        self.assertEqual(calls, [("clip.mp4", 39, 64, 48, True)])
 
     def test_chain_lane_refuses_a_stale_anchor(self):
         board = json.dumps({"clips": {"1": {"seconds": 9.4, "next": "on"},
@@ -436,7 +627,7 @@ class GenerationTests(unittest.TestCase):
         # clip 1 was rendered before clip 2 existed, so it carries no tail; clip 2 was then
         # rendered at the frame that tail-less plan gave it (136). Re-queueing clip 1 must not
         # invent the default 34-frame tail, drag clip 2 back to 102 and call that take stale.
-        audio_duration = 294 / 24
+        audio_duration = 328 / 24
         board = json.dumps({"clips": {"1": {"seconds": 7.292, "theme": 1},
                                       "2": {"seconds": 6.583, "theme": 1, "prompt": "second"}}})
         with tempfile.TemporaryDirectory() as tmp:

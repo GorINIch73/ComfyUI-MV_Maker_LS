@@ -22,6 +22,53 @@ function widget(node, name) {
     return node?.widgets?.find((item) => item.name === name) ?? null;
 }
 
+function graphLink(graph, linkId) {
+    if (linkId == null) return null;
+    return graph?.links?.[linkId] ?? graph?._links?.[linkId] ?? null;
+}
+
+// The player's project_name / target_root inputs are linked from the Director. ComfyUI
+// leaves the player's own widget copy untouched when the source changes, so reading that
+// copy keeps scanning the old project folder until the link is re-made by hand. Follow the
+// links to the node that actually owns the widget instead.
+function settingText(node, name, fallback = "") {
+    const graph = node?.graph ?? app.graph;
+    let current = node;
+    const seen = new Set();
+    const originOf = (item) => {
+        const link = graphLink(graph, item?.link);
+        const originId = link?.origin_id ?? link?.[1];
+        return originId == null ? null : graph?.getNodeById?.(originId) ?? null;
+    };
+    for (let depth = 0; current && depth < 32 && !seen.has(current); depth++) {
+        seen.add(current);
+        const named = current?.inputs?.find((item) => item.name === name);
+        const fromNamed = named ? originOf(named) : null;
+        if (fromNamed) {
+            current = fromNamed;
+            continue;
+        }
+        const own = widget(current, name);
+        if (own) {
+            const text = String(own.value ?? "").trim();
+            return text || fallback;
+        }
+        // A reroute / pass-through carries the value on its only linked input.
+        const linked = (current?.inputs ?? []).filter((item) => graphLink(graph, item?.link));
+        if (linked.length === 1) {
+            const next = originOf(linked[0]);
+            if (next) {
+                current = next;
+                continue;
+            }
+        }
+        break;
+    }
+    const own = widget(node, name);
+    const text = String(own?.value ?? "").trim();
+    return text || fallback;
+}
+
 function element(tag, styles = {}, text = "") {
     const item = document.createElement(tag);
     Object.assign(item.style, styles);
@@ -125,8 +172,8 @@ function describePart(part) {
 async function scanPlayer(node, force = false) {
     const ui = node?._h3PlayerUI;
     if (!ui || ui.busy) return;
-    const project = String(widget(node, "project_name")?.value ?? "");
-    const targetRoot = String(widget(node, "target_root")?.value ?? DEFAULT_TARGET_ROOT);
+    const project = settingText(node, "project_name", "");
+    const targetRoot = settingText(node, "target_root", DEFAULT_TARGET_ROOT);
     const key = JSON.stringify([project, targetRoot]);
     if (!force && ui.scanKey === key && Date.now() - ui.scannedAt < RESCAN_MS) return;
     let data = null;
@@ -301,8 +348,8 @@ async function playSelected(node) {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                project: String(widget(node, "project_name")?.value ?? ""),
-                target_root: String(widget(node, "target_root")?.value ?? DEFAULT_TARGET_ROOT),
+                project: settingText(node, "project_name", ""),
+                target_root: settingText(node, "target_root", DEFAULT_TARGET_ROOT),
                 clips,
                 trim: ui.trim,
             }),

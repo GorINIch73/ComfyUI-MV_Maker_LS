@@ -73,7 +73,7 @@ def plan_and_statuses(board_data: str, duration: float, project_name: str, targe
     # What the finished files really contribute to the cut. A rendered or attached clip's
     # interval is its own file's length, so every later clip sits on the song where that
     # footage really puts it instead of where this pass guessed it would be.
-    measured = seams.measured_contributions(dirs["clips"], records, links, ready)
+    measured = seams.measured_contributions(dirs["clips"], records, links, ready, pins=pins)
     # And where each take says it sits: a rendered clip holds both its length and its offset,
     # so an unrendered clip in front of it is planned to fill exactly the gap between them.
     starts = seams.recorded_placements(records, ready, pins, links)
@@ -129,19 +129,19 @@ def _av_streams(latent):
     return parts[0], parts[1]
 
 
-def _saved_latent_path(plan: dict, clip: int, take: int) -> Path:
+def _saved_latent_path(plan: dict, clip: int, take: int, version: int = 0) -> Path:
     return _project_dirs(plan["project"], plan["target_root"])["latents"] / \
-        f"{seams.take_stem(clip, take)}.pt"
+        f"{seams.take_stem(clip, take, version)}.pt"
 
 
-def _load_saved_latent(plan: dict, clip: int, take: int):
+def _load_saved_latent(plan: dict, clip: int, take: int, path=None):
     """Rebuild a joint AV latent from a take sidecar, shape-checked against the plan."""
     import torch
 
-    path = _saved_latent_path(plan, clip, take)
+    path = Path(str(path)) if path else _saved_latent_path(plan, clip, take)
     if not path.is_file():
-        raise FileNotFoundError(f"{plan['project']}: no latent sidecar for clip {clip} take {take}; "
-                                "the Chain lane has to render it first")
+        raise FileNotFoundError(f"{plan['project']}: no latent sidecar for clip {clip} take {take} "
+                                f"({path.name}); the Chain lane has to render it first")
     payload = torch.load(path, map_location="cpu", weights_only=False)
     video, audio = payload["video"], payload["audio"]
     if int(video.shape[3]) * 16 not in (0, int(plan["height"])) or \
@@ -152,6 +152,173 @@ def _load_saved_latent(plan: dict, clip: int, take: int):
     from comfy.nested_tensor import NestedTensor
 
     return {"samples": NestedTensor((video, audio)), "batch_index": [0]}
+
+
+def _probe_video_size(path: Path) -> tuple[int, int]:
+    if shutil.which("ffprobe") is None:
+        return 0, 0
+    try:
+        report = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "json", str(path)],
+            capture_output=True, text=True, check=True)
+        stream = json.loads(report.stdout)["streams"][0]
+        return int(stream.get("width", 0) or 0), int(stream.get("height", 0) or 0)
+    except (subprocess.SubprocessError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+        return 0, 0
+
+
+def _decode_clip_frames(path, count: int, width: int, height: int, from_end: bool = True):
+    """Decode `count` RGB frames from a rendered clip, repeating the last one if short."""
+    import torch
+
+    path = Path(str(path))
+    count = int(count)
+    if count <= 0:
+        return None
+    if not path.is_file():
+        raise FileNotFoundError(f"clip video not found: {path}")
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("ffmpeg is required to recover seam anchor frames from a clip video")
+    width, height = int(width or 0), int(height or 0)
+    if width <= 0 or height <= 0:
+        width, height = _probe_video_size(path)
+    if width <= 0 or height <= 0:
+        raise ValueError(f"cannot determine the frame size of {path}")
+
+    filters = []
+    total = seams.probe_frames(path, seams.FPS) if from_end else None
+    if from_end and total:
+        start = max(0, int(total) - count)
+        if start:
+            filters.append(f"select=gte(n\\,{start})")
+    filters.append(f"scale={width}:{height}:flags=bicubic")
+    command = ["ffmpeg", "-v", "error"]
+    if from_end and not total:
+        command += ["-sseof", f"-{max(0.5, (count + 2) / seams.FPS):.3f}"]
+    command += ["-i", str(path), "-vf", ",".join(filters),
+                "-frames:v", str(count), "-fps_mode", "passthrough",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    run = subprocess.run(command, capture_output=True)
+    if run.returncode and b"fps_mode" in (run.stderr or b""):
+        retry = [item for item in command]
+        index = retry.index("-fps_mode")
+        retry[index:index + 2] = ["-vsync", "0"]
+        run = subprocess.run(retry, capture_output=True)
+    if run.returncode:
+        error = run.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"cannot decode clip frames from {path}: {error[:500]}")
+
+    frame_bytes = width * height * 3
+    available = len(run.stdout) // frame_bytes
+    if available < 1:
+        raise ValueError(f"{path} decoded no video frames")
+    frames = torch.frombuffer(bytearray(run.stdout[:available * frame_bytes]),
+                              dtype=torch.uint8).view(available, height, width, 3)
+    frames = frames.to(torch.float32).div_(255.0)
+    if from_end:
+        frames = frames[-count:]
+    if int(frames.shape[0]) < count:
+        pad = count - int(frames.shape[0])
+        frames = torch.cat([frames, frames[-1:].repeat(pad, 1, 1, 1)], dim=0)
+    return frames[:count]
+
+
+_FALLBACK_VAE = None
+
+
+def _resolve_video_vae(vae):
+    """Explicit VAE input, or the H3 video VAE from the vae folder on older graphs."""
+    global _FALLBACK_VAE
+    if vae is not None:
+        return vae
+    if _FALLBACK_VAE is not None:
+        return _FALLBACK_VAE
+    try:
+        import comfy.sd
+        import comfy.utils
+    except Exception:
+        return None
+    names = list(folder_paths.get_filename_list("vae"))
+    candidates = [name for name in names
+                  if "minimax" in name.lower() and "video" in name.lower()]
+    if not candidates:
+        candidates = [name for name in names
+                      if "h3" in name.lower() and "video" in name.lower()]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda name: (0 if "fp16" in name.lower() else 1, name))
+    try:
+        path = folder_paths.get_full_path("vae", candidates[0])
+        if not path:
+            return None
+        sd, metadata = comfy.utils.load_torch_file(path, return_metadata=True)
+        loaded = comfy.sd.VAE(sd=sd, metadata=metadata)
+        loaded.throw_exception_if_invalid()
+        _FALLBACK_VAE = loaded
+        return loaded
+    except Exception:
+        return None
+
+
+def _encode_frames(vae, frames):
+    if vae is None:
+        raise ValueError("no latent sidecar and no video VAE: connect H3 VIDEO VAE to the "
+                         "SEAM ANCHORS OF THIS CLIP vae input, or install its VAE file")
+    video = vae.encode(frames)
+    if getattr(video, "ndim", 0) == 4:
+        video = video.unsqueeze(0)
+    if getattr(video, "ndim", 0) != 5:
+        raise ValueError(f"the video VAE returned {type(video).__name__}, expected a [B,C,T,H,W] latent")
+    return video
+
+
+def _joint_av_latent(video):
+    import torch
+    from comfy.nested_tensor import NestedTensor
+
+    audio = torch.zeros((int(video.shape[0]), 1, 2, 1),
+                        device=video.device, dtype=video.dtype)
+    return {"samples": NestedTensor((video, audio)), "batch_index": [0]}
+
+
+def _frames_anchor_latent(clip_plan: dict, clip: int, step: dict, mp4, vae,
+                          successor: dict | None = None, from_end: bool = True):
+    """Rebuild a missing latent sidecar from the rendered clip's own frames.
+
+    Head anchors take the clip's last `context` frames (the frames at the join); tail
+    anchors take the successor's first `tail` frames after its own head anchor.
+    """
+    mp4 = str(mp4 or "")
+    if not mp4 or not Path(mp4).is_file():
+        raise FileNotFoundError(
+            f"{clip_plan['project']}: clip {clip} has no latent sidecar and no clip video "
+            f"({mp4 or 'none'}) to recover anchor frames from")
+    count = int(step["tail"] if not from_end else step["context"])
+    frames = _decode_clip_frames(mp4, count, clip_plan.get("width", 0),
+                                 clip_plan.get("height", 0), from_end=from_end)
+    vae = _resolve_video_vae(vae)
+    video = _encode_frames(vae, frames)
+    if from_end:
+        expected = seams.video_latent_t(count) if seams.is_legal_run(count) \
+            else seams.latent_steps_for_frames(count)
+        if int(video.shape[2]) != expected:
+            raise ValueError(f"clip {clip}: {count} fallback frames encoded to {int(video.shape[2])} "
+                             f"video latent steps, expected {expected}")
+        return _joint_av_latent(video)
+    expected = seams.latent_steps_for_frames(count)
+    if int(video.shape[2]) != expected:
+        raise ValueError(f"clip {clip}: {count} fallback tail frames encoded to {int(video.shape[2])} "
+                         f"video latent steps, expected {expected}")
+    lead = int(seams.video_latent_t(int((successor or {}).get("context", 0) or 0))) \
+        if int((successor or {}).get("context", 0) or 0) else 0
+    if lead:
+        import torch
+        pad = torch.zeros((int(video.shape[0]), int(video.shape[1]), lead,
+                           int(video.shape[3]), int(video.shape[4])),
+                          device=video.device, dtype=video.dtype)
+        video = torch.cat([pad, video], dim=2)
+    return _joint_av_latent(video)
 
 
 class MiniMaxH3SimpleDirectorLS:
@@ -346,7 +513,8 @@ class MiniMaxH3LsSeamLatents:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"clip_plan": (PLAN_TYPE,)}}
+        return {"required": {"clip_plan": (PLAN_TYPE,)},
+                "optional": {"vae": ("VAE",)}}
 
     RETURN_TYPES = ("LATENT", "LATENT", "INT", "INT", "INT", "STRING")
     RETURN_NAMES = ("previous_latent", "next_latent", "context_length", "anchor_clip",
@@ -354,10 +522,11 @@ class MiniMaxH3LsSeamLatents:
     FUNCTION = "load"
     CATEGORY = SEAM_CATEGORY
 
-    def load(self, clip_plan):
+    def load(self, clip_plan, vae=None):
         step, clip = clip_plan["step"], clip_plan["clip"]
         neighbours = clip_plan.get("neighbours") or {}
         takes = clip_plan.get("anchor_takes") or {}
+        anchors = clip_plan.get("anchors") or {}
         report, previous, following = [], None, None
         anchor_clip = clip - 1 if step["context"] > 0 else 0
         if anchor_clip:
@@ -367,18 +536,42 @@ class MiniMaxH3LsSeamLatents:
                                  "but no ready take is recorded for it")
             source = neighbours.get(str(anchor_clip)) or step
             crop = seams.source_crop(source["frames"], source["tail"])
-            previous = _cropped_latent(_load_saved_latent(clip_plan, anchor_clip, take),
-                                       crop["latent_steps"])
-            report.append(f"head {step['context']} from clip {anchor_clip} take {take}, "
-                          f"source cut to {crop['frames']} frames")
+            path = anchors.get("prev_latent") or None
+            latent = None
+            try:
+                latent = _load_saved_latent(clip_plan, anchor_clip, take, path)
+            except FileNotFoundError:
+                latent = None
+            if latent is not None:
+                previous = _cropped_latent(latent, crop["latent_steps"])
+                report.append(f"head {step['context']} from clip {anchor_clip} take {take}, "
+                              f"source cut to {crop['frames']} frames")
+            else:
+                previous = _frames_anchor_latent(
+                    clip_plan, anchor_clip, step, anchors.get("prev_mp4"), vae, from_end=True)
+                report.append(f"head {step['context']} from clip {anchor_clip} frames "
+                              "(latent sidecar missing)")
         anchor_next = clip + 1 if step["tail"] > 0 else 0
         if anchor_next:
             take = int(takes.get(anchor_next, 0))
             if take <= 0:
                 raise ValueError(f"clip {clip} needs clip {anchor_next}'s take as its tail guide, "
                                  "but no ready take is recorded for it")
-            following = _load_saved_latent(clip_plan, anchor_next, take)
-            report.append(f"tail {step['tail']} from clip {anchor_next} take {take}")
+            path = anchors.get("next_latent") or None
+            latent = None
+            try:
+                latent = _load_saved_latent(clip_plan, anchor_next, take, path)
+            except FileNotFoundError:
+                latent = None
+            if latent is not None:
+                following = latent
+                report.append(f"tail {step['tail']} from clip {anchor_next} take {take}")
+            else:
+                following = _frames_anchor_latent(
+                    clip_plan, anchor_next, step, anchors.get("next_mp4"), vae,
+                    successor=neighbours.get(str(anchor_next)), from_end=False)
+                report.append(f"tail {step['tail']} from clip {anchor_next} frames "
+                              "(latent sidecar missing)")
         return (previous, following, step["context"] if anchor_clip else 0, anchor_clip, anchor_next,
                 f"clip {clip}: " + (", ".join(report) if report else "hard cut"))
 
@@ -406,7 +599,8 @@ class MiniMaxH3LsClipLatentSave:
         dirs = _project_dirs(clip_plan["project"], clip_plan["target_root"])
         dirs["latents"].mkdir(parents=True, exist_ok=True)
         video, audio = _av_streams(latent)
-        stem = seams.take_stem(clip, take)
+        version = seams.next_clip_version(dirs["clips"], clip, take)
+        stem = seams.take_stem(clip, take, version)
         target = dirs["latents"] / f"{stem}.pt"
         temp = target.with_suffix(".pt.tmp")
         torch.save({"video": video.detach().cpu().clone(), "audio": audio.detach().cpu().clone()}, temp)
@@ -416,7 +610,8 @@ class MiniMaxH3LsClipLatentSave:
             int(clip_plan["width"]) or int(video.shape[4]) * 16,
             int(clip_plan["height"]) or int(video.shape[3]) * 16,
             str(target), (dirs["clips"] / stem).as_posix(), clip_plan.get("prompt", ""),
-            datetime.datetime.now().isoformat(timespec="seconds"), clip_plan["fps"])
+            datetime.datetime.now().isoformat(timespec="seconds"), clip_plan["fps"],
+            version=version)
         seams.write_take(dirs["takes"], record)
         return (latent, str(target), f"{stem}: {step['frames']} frames at {step['start_frame']}, "
                                      f"anchors {step['context']}+{step['tail']}")
@@ -561,7 +756,8 @@ class MiniMaxH3LsAssembly:
         parts = seams.assembly_plan(plan, statuses, int(round(duration * seams.FPS)))
         dirs = _project_dirs(project_name, target_root)
         for part in parts:
-            part["mp4"] = seams.resolve_clip_mp4(dirs["clips"], part["clip"], part["take"], part["mp4"])
+            part["mp4"] = seams.resolve_clip_mp4(dirs["clips"], part["clip"], part["take"],
+                                                 part["mp4"], part.get("version", 0))
             if not part["mp4"]:
                 raise ValueError(f"clip {part['clip']} take {part['take']} has no MP4 in {dirs['clips']}")
         path = seams.write_manifest(dirs["project"] / "assembly_manifest.json",
@@ -668,6 +864,7 @@ def clip_folder_listing(project: str, target_root: str) -> dict:
         frames, context, tail = (int(record.get(key, 0) or 0)
                                  for key in ("frames", "context", "tail"))
         takes.append({"clip": int(record["clip"]), "take": int(record.get("take", 0) or 0),
+                      "version": int(record.get("version", 0) or 0),
                       "created": str(record.get("created", "")), "frames": frames,
                       "context": context, "tail": tail, "advance": frames - context - tail,
                       "start_frame": int(record.get("start_frame", 0) or 0),
@@ -692,18 +889,29 @@ def register_routes() -> None:
     routes = PromptServer.instance.routes
     preview_lock = asyncio.Lock()
 
-    @routes.get("/mvls_ls/status")
+    @routes.post("/mvls_ls/status")
     async def mvls_status(request):
         from aiohttp import web
 
-        query = request.query
+        # The board carries every clip prompt and easily outgrows aiohttp's request-line
+        # limit, so it travels in a POST body instead of the query string.
         try:
-            duration = float(query.get("song_seconds", "0") or 0)
+            payload = await request.json()
+        except (json.JSONDecodeError, TypeError) as error:
+            return web.json_response({"error": f"the status request could not be read: {error}"},
+                                     status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "the status request must be a JSON object"}, status=400)
+        try:
+            duration = float(payload.get("song_seconds", "0") or 0)
             plan, statuses, _ = plan_and_statuses(
-                query.get("board", ""), duration, query.get("project", "My Music Video"),
-                query.get("target_root", seams.OUTPUT_ROOT), query.get("seam_lane", "chain"),
-                int(float(query.get("width", "0") or 0)), int(float(query.get("height", "0") or 0)))
-        except (ValueError, json.JSONDecodeError) as error:
+                str(payload.get("board", "")), duration,
+                str(payload.get("project", "My Music Video")),
+                str(payload.get("target_root", seams.OUTPUT_ROOT)),
+                str(payload.get("seam_lane", "chain")),
+                int(float(payload.get("width", "0") or 0)),
+                int(float(payload.get("height", "0") or 0)))
+        except (ValueError, TypeError, json.JSONDecodeError) as error:
             return web.json_response({"error": str(error)}, status=400)
         return web.json_response({
             "song_seconds": duration,

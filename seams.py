@@ -18,7 +18,7 @@ CLIP_FILE_SUFFIXES = (".mp4", ".mov", ".mkv", ".webm")
 # comfy.ldm.minimax.model: pixel frames per video-latent step, repeating every 5 steps.
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 _FINGERPRINT_KEYS = ("frames", "start_frame", "context", "tail", "width", "height", "fps")
-_CLIP_TAKE = re.compile(r"clip_(\d+)_take_(\d+)")
+_CLIP_TAKE = re.compile(r"clip_(\d+)_take_(\d+)(?:_(\d+))?")
 
 
 def safe_name(value: str, fallback: str = "project") -> str:
@@ -60,8 +60,28 @@ def project_dirs(output_dir, project: str, root: str = OUTPUT_ROOT) -> dict[str,
     return dirs
 
 
-def take_stem(clip: int, take: int) -> str:
-    return f"clip_{int(clip):04d}_take_{int(take):04d}"
+def take_stem(clip: int, take: int, version: int = 0) -> str:
+    stem = f"clip_{int(clip):04d}_take_{int(take):04d}"
+    return f"{stem}_{int(version):05d}" if version else stem
+
+
+def next_clip_version(clips_dir, clip: int, take: int) -> int:
+    """Next VHS counter the clips folder will use for this clip/take prefix.
+
+    The clip MP4 is named by VHS with a five-digit counter after the filename prefix;
+    the latent sidecar follows the same version, so re-rendering the same take never
+    overwrites the latent earlier versions still anchor on.
+    """
+    base = take_stem(clip, take)
+    pattern = re.compile(rf"^{re.escape(base)}_(\d+)")
+    highest = 0
+    for path in Path(clips_dir).glob(f"{base}_*"):
+        if not path.is_file():
+            continue
+        match = pattern.match(path.name)
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return highest + 1
 
 
 def board_attachments(board: dict) -> dict[int, dict]:
@@ -108,6 +128,12 @@ def attached_take(name: str) -> int:
     return int(match.group(2)) if match else 0
 
 
+def attached_version(name: str) -> int:
+    """Rendered version counter carried by a clip filename, 0 for legacy names."""
+    match = _CLIP_TAKE.search(str(name))
+    return int(match.group(3)) if match and match.group(3) else 0
+
+
 def take_files(clips_dir) -> list[dict]:
     """Every clip video in a project's clips folder, oldest name first."""
     found = []
@@ -122,14 +148,17 @@ def take_files(clips_dir) -> list[dict]:
         found.append({"name": path.name, "path": str(path),
                       "clip": int(match.group(1)) if match else None,
                       "take": int(match.group(2)) if match else 0,
+                      "version": int(match.group(3)) if match and match.group(3) else 0,
                       "stamp": info.st_mtime if info else 0.0,
                       "bytes": info.st_size if info else 0})
     return found
 
 
 def newest_of(records: list[dict]) -> dict | None:
-    """Newest of a clip's take records, by creation stamp then take number."""
-    return max(records, key=lambda rec: (str(rec.get("created", "")), int(rec.get("take", 0))),
+    """Newest of a clip's take records, by creation stamp then take and version."""
+    return max(records, key=lambda rec: (str(rec.get("created", "")),
+                                         int(rec.get("take", 0) or 0),
+                                         int(rec.get("version", 0) or 0)),
                default=None)
 
 
@@ -178,25 +207,48 @@ def record_anchor_fingerprint(record: dict) -> tuple | None:
 
 def make_take_record(clip: int, take: int, step: dict, width: int, height: int,
                      latent: str, mp4: str, prompt: str = "", created: str = "",
-                     fps: int = FPS) -> dict:
+                     fps: int = FPS, version: int = 0) -> dict:
     # The sidecar is what a later plan re-scans: `start_frame` is where this take sits on the
     # song and `advance` how long the clip really is, so the rendered file fixes both and only
     # clips with nothing rendered around them can be moved or resized.
     record = dict(zip(_FINGERPRINT_KEYS, plan_fingerprint(step, width, height, fps)))
     advance = step.get("advance", step["frames"] - step["context"] - step["tail"])
-    record.update({"clip": int(clip), "take": int(take), "advance": int(advance),
+    record.update({"clip": int(clip), "take": int(take), "version": int(version),
+                   "advance": int(advance),
                    "exact": bool(step.get("exact", False)),
                    "latent": str(latent), "mp4": str(mp4),
                    "prompt_hash": prompt_hash(prompt), "created": str(created)})
     return record
 
 
+def _attached_record(mine, name):
+    """Record of the exact file the board attached, or a legacy same-take record.
+
+    The VHS version counter is part of the filename: a pin to an earlier render must
+    read that render's latent and geometry, never the newest version of the take.
+    """
+    take, version = attached_take(name), attached_version(name)
+    if not take:
+        return None
+    if version:
+        exact = next((record for record in mine
+                      if int(record.get("take", -1)) == take
+                      and int(record.get("version", 0) or 0) == version), None)
+        if exact:
+            return exact
+        return next((record for record in mine
+                     if int(record.get("take", -1)) == take
+                     and int(record.get("version", 0) or 0) == 0), None)
+    return newest_of([record for record in mine
+                      if int(record.get("take", -1)) == take])
+
+
 def _chosen_record(clip, mine, take, links):
-    if take is None:
-        attached = str((links or {}).get(clip, {}).get("file", "")).strip()
-        take = attached_take(attached) if attached else 0
-    chosen = next((record for record in mine
-                   if int(record.get("take", -1)) == take), None) if take else None
+    attached = str((links or {}).get(clip, {}).get("file", "")).strip()
+    if attached:
+        return _attached_record(mine, attached)
+    chosen = newest_of([record for record in mine
+                        if int(record.get("take", -1)) == int(take)]) if take else None
     return chosen or newest_of(mine)
 
 
@@ -273,7 +325,8 @@ def write_take(takes_dir, record: dict) -> Path:
     """Write the record as its own file, atomically, so a crash cannot leave half JSON."""
     takes_dir = Path(takes_dir)
     takes_dir.mkdir(parents=True, exist_ok=True)
-    path = takes_dir / f"{take_stem(record['clip'], record['take'])}.json"
+    stem = take_stem(record["clip"], record["take"], int(record.get("version", 0) or 0))
+    path = takes_dir / f"{stem}.json"
     temp = path.with_suffix(".json.tmp")
     temp.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
     temp.replace(path)
@@ -292,6 +345,17 @@ def read_takes(takes_dir) -> list[dict]:
     return records
 
 
+def _resolved_mp4(clips_dir, clip: int, record: dict | None) -> str:
+    if not record:
+        return ""
+    path = str(record.get("mp4", ""))
+    if clips_dir is None:
+        return path
+    found = resolve_clip_mp4(clips_dir, int(clip), int(record.get("take", 0) or 0), path,
+                             int(record.get("version", 0) or 0))
+    return found or path
+
+
 def clip_status(clip: int, step: dict, records: list[dict], width: int, height: int,
                 pinned_take=None, link: dict | None = None, clips_dir=None) -> dict:
     """`empty` / `stale` / `ready` / `detached` / `missing` for one clip against the current plan.
@@ -304,17 +368,19 @@ def clip_status(clip: int, step: dict, records: list[dict], width: int, height: 
     mine = [rec for rec in records if int(rec.get("clip", -1)) == int(clip)]
     link = link or {}
     if link.get("unlinked"):
-        return {"status": "detached", "clip": int(clip), "take": None, "mp4": "", "file": "",
-                "latent": "", "takes": [], "stale_takes": [], "created": ""}
+        return {"status": "detached", "clip": int(clip), "take": None, "version": 0,
+                "mp4": "", "file": "", "latent": "", "takes": [], "stale_takes": [], "created": ""}
     attached = str(link.get("file", "")).strip()
     if attached:
         path = resolve_clip_file(clips_dir, attached)
         take = attached_take(attached)
-        record = next((rec for rec in mine if int(rec.get("take", -1)) == take), None) if take else None
+        record = _attached_record(mine, attached)
         if not path:
-            return {"status": "missing", "clip": int(clip), "take": take or None, "mp4": "",
-                    "file": attached, "latent": "", "takes": [], "stale_takes": [], "created": ""}
+            return {"status": "missing", "clip": int(clip), "take": take or None,
+                    "version": attached_version(attached), "mp4": "", "file": attached,
+                    "latent": "", "takes": [], "stale_takes": [], "created": ""}
         return {"status": "ready", "clip": int(clip), "take": take, "mp4": path, "file": attached,
+                "version": int((record or {}).get("version", 0) or 0) or attached_version(attached),
                 "attached": True, "latent": (record or {}).get("latent", ""),
                 "takes": [take] if take else [], "stale_takes": [],
                 "created": (record or {}).get("created", "")}
@@ -325,26 +391,42 @@ def clip_status(clip: int, step: dict, records: list[dict], width: int, height: 
     # A demanded tail grows its own clip's run but delivers the same frames, so a take that is
     # stale only for that tail still feeds its successor's head anchor.
     wanted_anchor = plan_anchor_fingerprint(step, width, height)
-    anchor_ok = any(anchors_match(wanted_anchor, record_anchor_fingerprint(rec)) for rec in stale)
+    anchor_records = [rec for rec in stale
+                      if anchors_match(wanted_anchor, record_anchor_fingerprint(rec))]
+    anchor_ok = bool(anchor_records)
+    takes = sorted({int(r.get("take", 0)) for r in candidates})
+    stale_takes = sorted({int(r.get("take", 0)) for r in stale})
 
     if pinned_take is not None:
-        chosen = next((rec for rec in candidates if int(rec.get("take", -1)) == int(pinned_take)), None)
+        chosen = newest_of([rec for rec in candidates
+                            if int(rec.get("take", -1)) == int(pinned_take)])
         if chosen is None:
+            anchor_rec = newest_of([rec for rec in anchor_records
+                                    if int(rec.get("take", -1)) == int(pinned_take)])
+            anchor_rec = anchor_rec or newest_of(anchor_records)
             return {"status": "stale", "clip": int(clip), "take": int(pinned_take),
                     "pinned": int(pinned_take), "anchor_ok": anchor_ok,
-                    "takes": sorted(int(r.get("take", 0)) for r in candidates),
-                    "stale_takes": sorted(int(r.get("take", 0)) for r in stale)}
+                    "latent": (anchor_rec or {}).get("latent", ""),
+                    "mp4": _resolved_mp4(clips_dir, clip, anchor_rec),
+                    "version": int((anchor_rec or {}).get("version", 0) or 0),
+                    "takes": takes, "stale_takes": stale_takes}
     else:
         chosen = newest_of(candidates)
         if chosen is None:
-            return {"status": "empty" if not stale else "stale", "clip": int(clip), "take": None,
-                    "anchor_ok": anchor_ok, "takes": [],
-                    "stale_takes": sorted(int(r.get("take", 0)) for r in stale)}
+            anchor_rec = newest_of(anchor_records)
+            return {"status": "empty" if not stale else "stale", "clip": int(clip),
+                    "take": int(anchor_rec.get("take", 0)) if anchor_rec else None,
+                    "anchor_ok": anchor_ok,
+                    "latent": (anchor_rec or {}).get("latent", ""),
+                    "mp4": _resolved_mp4(clips_dir, clip, anchor_rec),
+                    "version": int((anchor_rec or {}).get("version", 0) or 0),
+                    "takes": [], "stale_takes": stale_takes}
 
     return {"status": "ready", "clip": int(clip), "take": int(chosen.get("take", 0)),
-            "latent": chosen.get("latent", ""), "mp4": chosen.get("mp4", ""),
-            "takes": sorted(int(r.get("take", 0)) for r in candidates),
-            "stale_takes": sorted(int(r.get("take", 0)) for r in stale),
+            "version": int(chosen.get("version", 0) or 0),
+            "latent": chosen.get("latent", ""),
+            "mp4": _resolved_mp4(clips_dir, clip, chosen),
+            "takes": takes, "stale_takes": stale_takes,
             "created": chosen.get("created", "")}
 
 
@@ -384,12 +466,14 @@ def ready_numbers(statuses: dict) -> set[int]:
 
 
 def anchor_paths(statuses: dict, plan: dict, clip: int) -> dict:
-    """Latent files feeding the two anchors of `clip`, empty when that side is not anchored."""
+    """Latent and clip files feeding the two anchors of `clip`, empty when unanchored."""
     step = plan[clip]
     previous = statuses.get(clip - 1, {}) if step["context"] > 0 else {}
     following = statuses.get(clip + 1, {}) if step["tail"] > 0 else {}
     return {"prev_latent": previous.get("latent", "") if step["context"] > 0 else "",
             "next_latent": following.get("latent", "") if step["tail"] > 0 else "",
+            "prev_mp4": previous.get("mp4", "") if step["context"] > 0 else "",
+            "next_mp4": following.get("mp4", "") if step["tail"] > 0 else "",
             "anchor_prev": int(clip - 1) if step["context"] > 0 else 0,
             "anchor_next": int(clip + 1) if step["tail"] > 0 else 0}
 
@@ -413,10 +497,15 @@ def trim_window(total_frames: int, head: int, tail: int, sample_rate: int, fps: 
             "sample_start": int(round(head / float(fps) * int(sample_rate))),
             "sample_end": int(round(end / float(fps) * int(sample_rate)))}
 
-def resolve_clip_mp4(clips_dir, clip: int, take: int, recorded: str = "") -> str:
-    """Locate the rendered MP4 of a take: the recorded prefix first, then the VHS naming."""
+def resolve_clip_mp4(clips_dir, clip: int, take: int, recorded: str = "",
+                     version: int = 0) -> str:
+    """Locate the rendered MP4 of a take/version, falling back to the recorded prefix."""
     if recorded and Path(recorded).is_file():
         return recorded
+    version = int(version or 0)
+    if version:
+        matches = sorted(Path(clips_dir).glob(f"{take_stem(clip, take)}_{version:05d}*.mp4"))
+        return str(matches[-1]) if matches else ""
     matches = sorted(Path(clips_dir).glob(f"{take_stem(clip, take)}*.mp4"))
     return str(matches[-1]) if matches else (recorded or "")
 
@@ -578,7 +667,8 @@ def assembly_plan(plan: dict, statuses: dict, song_frames: int | None = None) ->
         status = statuses.get(clip, {"status": "empty"})
         if status["status"] != "ready":
             raise ValueError(f"cannot assemble: clip {clip} is {status['status']}")
-        parts.append({"clip": clip, "take": status["take"], "mp4": status["mp4"],
+        parts.append({"clip": clip, "take": status["take"],
+                      "version": int(status.get("version", 0) or 0), "mp4": status["mp4"],
                       "start_frame": cursor, "frames": int(step["advance"]),
                       "advance": int(step["advance"]),
                       "drop_head": int(step["context"]), "drop_tail": int(step["tail"]),
@@ -707,7 +797,8 @@ def take_contribution(clips_dir, clip: int, record: dict | None = None,
         path = resolve_clip_file(clips_dir, attached)
     elif record:
         path = resolve_clip_mp4(clips_dir, int(record.get("clip", clip)),
-                                int(record.get("take", 0) or 0), str(record.get("mp4", "")))
+                                int(record.get("take", 0) or 0), str(record.get("mp4", "")),
+                                int(record.get("version", 0) or 0))
     else:
         path = ""
     probed = probe_frames_once(path, fps) if path else None
@@ -721,14 +812,17 @@ def take_contribution(clips_dir, clip: int, record: dict | None = None,
 
 
 def measured_contributions(clips_dir, records: list[dict], links: dict[int, dict],
-                           ready, fps: int = FPS) -> dict[int, int]:
+                           ready, fps: int = FPS, pins: dict | None = None) -> dict[int, int]:
     """Measured cut contribution of every clip that already has a finished file."""
+    wanted = {int(key): int(value) for key, value in (pins or {}).items()
+              if str(key).lstrip("-").isdigit() and str(value).lstrip("-").isdigit()}
     contributions = {}
     for clip in sorted(int(item) for item in ready):
         link = links.get(clip) or {}
         if link.get("unlinked"):
             continue
-        record = newest_of([rec for rec in records if int(rec.get("clip", -1)) == clip])
+        mine = [rec for rec in records if int(rec.get("clip", -1)) == clip]
+        record = _chosen_record(clip, mine, wanted.get(clip), links)
         frames = take_contribution(clips_dir, clip, record, link, fps)
         if frames:
             contributions[clip] = frames
@@ -761,8 +855,9 @@ def preview_parts(clips_dir, records: list[dict], clips: list[int], trim: bool =
         record = newest_of([rec for rec in records if int(rec.get("clip", -1)) == clip])
         named = [item for item in files if item["clip"] == clip]
         if record:
-            path = resolve_clip_mp4(clips_dir, clip, int(record.get("take", 0)),
-                                    str(record.get("mp4", "")))
+            path = resolve_clip_mp4(clips_dir, clip, int(record.get("take", 0) or 0),
+                                    str(record.get("mp4", "")),
+                                    int(record.get("version", 0) or 0))
         else:
             path = named[-1]["path"] if named else ""
         if not path or not Path(path).is_file():
